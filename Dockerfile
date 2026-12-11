@@ -8,11 +8,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8080 DATA_DIR=/app/data CH
 WORKDIR /app
 COPY requirements.txt .
 COPY --from=math /app/node_modules/katex /app/node_modules/katex
-COPY --chmod=755 cube ./cube
+COPY cube ./cube
 RUN apt-get update \
     && apt-get install -y --no-install-recommends chromium chromium-sandbox fonts-dejavu-core tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt \
+    && chmod -R a+rX /app/cube \
     && useradd --create-home --uid 10001 cube \
     && mkdir /app/data \
     && chown cube:cube /app/data
