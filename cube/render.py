@@ -20,6 +20,8 @@ h1{font-size:49px;line-height:1.13;margin:13px 0}p{margin:10px 0;white-space:pre
 h2{font-size:24px;background:#dff4f5;padding:8px 12px;margin:17px 0 11px}
 b.number{display:inline-block;background:#09676c;color:white;padding:2px 9px;margin-right:10px}
 table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:20px;margin-top:12px}
+figure{margin:18px 0;padding:8px;background:#f4fafb}figure svg{width:100%;display:block;font:15px sans-serif}
+figcaption{text-align:center;font-size:19px}
 td,th{border:1px solid #91b3b6;padding:8px 10px;text-align:left}th{background:#dff4f5}
 """
 
@@ -62,6 +64,8 @@ def pages(answer):
                     table += "<tr>" + "".join(f"<{tag}>{esc(cell)}</{tag}>" for cell in row) + "</tr>"
                 blocks.append((600 + sum(len(cell) for row in group for cell in row),
                                section_index, heading, table + "</table>"))
+        if section.diagram:
+            blocks.append((1450, section_index, heading, section.diagram.svg()))
     result = []
     current = []
     weight = 0
@@ -83,7 +87,11 @@ FORMULAS = r"""() => {
   const pattern = /\\\(([\s\S]*?)\\\)|\\\[([\s\S]*?)\\\]/g;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const nodes = [];
-  while (walker.nextNode()) nodes.push(walker.currentNode);
+  while (walker.nextNode()) {
+    if (walker.currentNode.parentElement?.namespaceURI === 'http://www.w3.org/1999/xhtml') {
+      nodes.push(walker.currentNode);
+    }
+  }
   for (const cell of nodes) {
     const matches = [...cell.data.matchAll(pattern)];
     if (!matches.length) continue;

@@ -420,3 +420,194 @@ def test_paid_pending_after_timeout(tmp_path):
     asyncio.run(scenario())
     assert len(calls) == 1
     assert store.rows("SELECT state,micros FROM spending") == [{"state": "pending", "micros": 9_000_000}]
+
+
+def test_transcript_reuse_requires_opt_in_and_matching_context(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from cube.solver import Analysis, transcript_digest
+
+    task = Task(subject="math", difficulty=4, extracted_condition="Вариант 2: 2 × 5", visual_required=False)
+    analysis = Analysis(tasks=[task], complete_transcript=True)
+    store = Store(tmp_path)
+    cached, current = b"first photo", b"second photo"
+    caption = "Решите пункт 1"
+    digest = transcript_digest(caption, [cached], analysis)
+    assert transcript_digest(caption, [current], analysis) == digest
+    assert transcript_digest("Решите пункт 2", [current], analysis) != digest
+    visual = task.model_copy(update={"visual_required": True})
+    assert transcript_digest(caption, [current], Analysis(tasks=[visual], complete_transcript=True)) is None
+    changed = task.model_copy(update={"extracted_condition": "Вариант 2: 2 × 6"})
+    assert transcript_digest(caption, [current], Analysis(tasks=[changed], complete_transcript=True)) != digest
+
+    first = identity(caption, [cached])
+    store.capture_answer(first, answer().model_dump_json(), digest)
+    store.run("UPDATE cache SET state='approved' WHERE id=?", (first,))
+    assert store.transcript_answer(digest) is None
+    store.run("UPDATE cache_transcript SET enabled=1 WHERE cache_id=?", (first,))
+
+    async def lookup():
+        async with httpx.AsyncClient() as client:
+            solver = Solver(config(), store, client)
+            solver.analysis = AsyncMock(return_value=analysis)
+            solver.paid = AsyncMock(side_effect=AssertionError("unexpected paid request"))
+            response, question = await solver.solve("transcript", caption, [current])
+            assert question is None
+            assert response.title == answer().title
+            solver.analysis.assert_awaited_once()
+
+    asyncio.run(lookup())
+    second = identity(caption, [current])
+    store.capture_answer(second, answer().model_dump_json(), digest)
+    store.run("UPDATE cache SET state='approved' WHERE id=?", (second,))
+    store.run("UPDATE cache_transcript SET enabled=1 WHERE cache_id=?", (second,))
+    assert store.transcript_answer(digest) is None
+    store.run("UPDATE cache SET state='rejected' WHERE id=?", (second,))
+    assert store.transcript_answer(digest)
+
+
+def test_confirmed_charge_updates_cap_without_losing_audit(tmp_path):
+    store = Store(tmp_path)
+    assert store.reserve_budget("paid", "2099-12", 8, 10)
+    assert not store.reserve_budget("second", "2099-12", 3, 10)
+    assert store.reconcile_spending("paid", 2, 15, "statement-1")
+    assert store.reserve_budget("second", "2099-12", 3, 10)
+    assert not store.reconcile_spending("paid", 0, 15, "statement-2")
+    row, = store.rows("SELECT detail FROM audit")
+    assert json.loads(row["detail"]) == {
+        "operation": "paid", "reserved": 8, "charged": 2, "reference": "statement-1",
+    }
+    assert store.reconcile_spending("second", 9, 15, "statement-3")
+    assert not store.reserve_budget("third", "2099-12", 1, 10)
+
+
+def test_recovery_verifies_paid_checkpoint_without_new_provider_call(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from cube.solver import Analysis
+
+    store = Store(tmp_path)
+    job = "checkpoint"
+    analysis = Analysis(tasks=[Task(subject="math", difficulty=4, extracted_condition="Задание",
+                                    visual_required=False)])
+    store.run("INSERT INTO jobs(id,update_id,chat,message,user,state,created,output) VALUES (?,?,?,?,?,?,?,?)", (
+        job, 1, -1001, 1, 50, "solving", time.time(),
+        json.dumps({"analysis": analysis.model_dump(), "answer": answer().model_dump()}),
+    ))
+
+    async def check():
+        async with httpx.AsyncClient() as client:
+            solver = Solver(config(), store, client)
+            solver.analysis = AsyncMock(side_effect=AssertionError("analysis repeated"))
+            solver.paid = AsyncMock(side_effect=AssertionError("billing repeated"))
+            solver.verify = AsyncMock()
+            result, question = await solver.solve(job, "Проверка", [])
+            assert result == answer() and question is None
+            solver.verify.assert_awaited_once()
+
+    asyncio.run(check())
+
+
+def test_independent_pool_windows_survive_restart(tmp_path):
+    store = Store(tmp_path)
+    store.run("INSERT INTO pool_windows VALUES (?,?,?)", ("runtime", "short", 100))
+    store.run("INSERT INTO pool_windows VALUES (?,?,?)", ("runtime", "weekly", 200))
+    restored = Store(tmp_path)
+    assert restored.pool_blocked("runtime", 150)
+    assert not restored.pool_blocked("runtime", 200)
+    assert not restored.pool_blocked("other", 50)
+
+
+def test_diagram_scale_and_escaped_labels():
+    from pydantic import ValidationError
+
+    from cube.diagram import Diagram
+
+    diagram = Diagram.model_validate({
+        "title": "Схема <tag>", "axes": False,
+        "paths": [{"closed": True, "points": [
+            {"x": 0, "y": 0, "label": "A<script>"}, {"x": 1, "y": 0}, {"x": 1, "y": 1},
+        ]}],
+    })
+    svg = diagram.svg()
+    assert '<polygon points="318.00,382.00 642.00,382.00 642.00,58.00"' in svg
+    assert "A&lt;script&gt;" in svg and "<script>" not in svg
+    assert "Схема &lt;tag&gt;" in svg
+    assert "→ начало" in diagram.coordinates()
+    with pytest.raises(ValidationError):
+        Diagram.model_validate({"title": "Тест", "paths": [{"points": [
+            {"x": float("inf"), "y": 1}, {"x": 0, "y": 0},
+        ]}]})
+
+
+def test_admin_import_spending_and_transcript_review(tmp_path):
+    import base64
+
+    cfg = config()
+    cfg.env.update({"PUBLIC_BASE_URL": "https://example.test", "TELEGRAM_LOGIN_CLIENT_ID": "10",
+                    "TELEGRAM_LOGIN_CLIENT_SECRET": "fake-secret", "SESSION_SECRET": "x" * 32,
+                    "ADMIN_TELEGRAM_IDS": "15",
+                    "KEY_ENCRYPTION_SECRET": base64.urlsafe_b64encode(bytes(range(32))).decode()})
+    store = Store(tmp_path)
+    session = "mock-session"
+    store.run("INSERT INTO sessions VALUES (?,?,?,?)", (
+        hmac.new(b"x" * 32, session.encode(), hashlib.sha256).hexdigest(),
+        "admin", json.dumps({"user": 15, "csrf": "fake"}), time.time() + 60,
+    ))
+    with TestClient(create_app(cfg, store, bot_enabled=False), base_url="https://example.test") as client:
+        client.cookies.set("__Host-cube", session)
+        headers = {"origin": "https://example.test", "x-csrf-token": "fake"}
+        entry = {"account": "batch", "label": "mock", "secret": "fake-provider-value"}
+        assert client.post("/admin/api/keys/import", headers=headers, json=[entry, entry]).status_code == 409
+        assert not store.rows("SELECT * FROM pool")
+        assert client.post("/admin/api/keys/import", headers=headers, json=[
+            entry, entry | {"secret": "fake-provider-value-2"},
+        ]).json() == {"ok": True, "count": 2}
+        overview = client.get("/admin/api/overview").text
+        assert entry["secret"] not in overview
+        assert all(entry["secret"] not in row["secret"] for row in store.rows("SELECT secret FROM pool"))
+        assert client.put("/admin/api/pool/batch/weekly", headers=headers, json={"until": 4_000_000_000}).status_code == 200
+        assert store.pool_blocked("batch", time.time())
+
+        assert store.reserve_budget("paid", "2099-12", 8, 10)
+        value = {"micros": 3, "reference": "statement"}
+        assert client.post("/admin/api/spending/paid", json=value).status_code == 403
+        assert client.post("/admin/api/spending/paid", headers=headers, json=value).status_code == 200
+        assert store.rows("SELECT micros,state FROM spending") == [{"micros": 3, "state": "confirmed"}]
+
+        cache_id = "1" * 64
+        store.capture_answer(cache_id, answer().model_dump_json(), "digest")
+        decision = {"action": "approve", "reason": "Проверено", "reuse_transcript": True}
+        assert client.post(f"/admin/api/cache/{cache_id}", headers=headers, json=decision).status_code == 200
+        assert store.transcript_answer("digest")
+        assert client.post(f"/admin/api/cache/{cache_id}", headers=headers,
+                           json={"action": "delete", "reason": "Устарело"}).status_code == 200
+        assert not store.rows("SELECT * FROM cache_transcript")
+
+
+def test_delivery_continues_after_confirmed_part_without_duplicate(tmp_path, monkeypatch):
+    service = bot(tmp_path, "png")
+    service.telegram.left.add(-900)
+    saved = service.store.record_delivery
+
+    def stop_after_confirmation(job, progress, final, cleanup):
+        saved(job, progress, final, cleanup)
+        if progress == 1:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(service.store, "record_delivery", stop_after_confirmation)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run_one(service, message()))
+
+    monkeypatch.setattr(service.store, "record_delivery", saved)
+    row, = service.store.rows("SELECT * FROM jobs")
+    assert row["progress"] == 1 and row["state"] == "ready"
+    assert service.store.rows("SELECT state FROM quota") == [{"state": "reserved"}]
+
+    asyncio.run(service.process(row))
+    assert service.solver.calls == 1
+    assert sum(method == "editMessageMedia" for method, _ in service.telegram.calls) == 1
+    assert sum(method == "sendDocument" for method, _ in service.telegram.calls) == 1
+    assert service.store.rows("SELECT progress,state FROM jobs") == [{"progress": 2, "state": "done"}]
+    assert service.store.rows("SELECT state FROM quota") == [{"state": "used"}]
+    assert not service.store.rows("SELECT * FROM delivery_checkpoint")

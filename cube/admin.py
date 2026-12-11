@@ -65,7 +65,7 @@ class KeyEntry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     account: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     label: str = Field(min_length=1, max_length=120)
-    secret: str = Field(min_length=10, max_length=4096)
+    secret: str = Field(min_length=10, max_length=4096, pattern=r"^[!-~]+$")
 
 
 class Decision(BaseModel):
@@ -73,6 +73,18 @@ class Decision(BaseModel):
     action: str = Field(pattern=r"^(approve|reject|delete|review)$")
     reason: str = Field(min_length=1, max_length=200)
     solution: Answer | None = None
+    reuse_transcript: bool = False
+
+
+class SpendingReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    micros: int = Field(ge=0, le=1_000_000_000)
+    reference: str = Field(min_length=1, max_length=200)
+
+
+class PoolWindow(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    until: int = Field(ge=0, le=4_102_444_800)
 
 
 def b64(data):
@@ -230,6 +242,10 @@ def build_admin(config, store, client, vault):
             "quota": store.rows("SELECT day,state,COUNT(*) AS count FROM quota GROUP BY day,state ORDER BY day DESC LIMIT 20"),
             "spending": store.rows("SELECT period,state,SUM(micros) AS micros FROM spending GROUP BY period,state"),
             "keys": store.rows("SELECT fingerprint,account,label,enabled FROM pool"),
+            "spending_review": store.rows(
+                "SELECT id,period,micros,state FROM spending WHERE state IN ('pending','estimated') "
+                "ORDER BY period DESC, rowid DESC LIMIT 50"
+            ),
             "windows": store.rows("SELECT account,name,blocked FROM pool_windows"),
             "models": store.kv("models", []),
             "templates": store.kv("templates", {}),
@@ -290,19 +306,34 @@ def build_admin(config, store, client, vault):
             raise HTTPException(404)
         return replace(name, previous, user)
 
+    def save_keys(values, user):
+        if not vault.aes:
+            raise HTTPException(409)
+        runtime_secret = config.get("SENSENOVA_API_KEY").encode()
+        with store.transaction() as con:
+            for value in values:
+                if secrets.compare_digest(value.secret.encode(), runtime_secret):
+                    raise HTTPException(409)
+                fingerprint = digest(value.secret)
+                added = con.execute(
+                    "INSERT OR IGNORE INTO pool(fingerprint,account,label,secret,enabled) VALUES (?,?,?,?,1)",
+                    (fingerprint, value.account, value.label, vault.encrypt(value.secret)),
+                ).rowcount
+                if not added:
+                    raise HTTPException(409)
+                con.execute("INSERT INTO audit VALUES (?,?,?,?)", (time.time(), user, "add_key", fingerprint[:12]))
+        return {"ok": True, "count": len(values)}
+
     @router.post("/admin/api/keys")
     async def add_key(request: Request, value: KeyEntry):
+        return save_keys([value], auth(request, True)["user"])
+
+    @router.post("/admin/api/keys/import")
+    async def import_keys(request: Request, values: list[KeyEntry]):
         user = auth(request, True)["user"]
-        if not vault.aes or secrets.compare_digest(value.secret, config.get("SENSENOVA_API_KEY")):
-            raise HTTPException(409)
-        fingerprint = digest(value.secret)
-        with store.transaction() as con:
-            added = con.execute("INSERT OR IGNORE INTO pool(fingerprint,account,label,secret,enabled) VALUES (?,?,?,?,1)",
-                                (fingerprint, value.account, value.label, vault.encrypt(value.secret))).rowcount
-            if not added:
-                raise HTTPException(409)
-            con.execute("INSERT INTO audit VALUES (?,?,?,?)", (time.time(), user, "add_key", fingerprint[:12]))
-        return {"ok": True}
+        if not 1 <= len(values) <= 100:
+            raise HTTPException(422)
+        return save_keys(values, user)
 
     @router.post("/admin/api/keys/{fingerprint}/{operation}")
     async def change_key(request: Request, fingerprint: str, operation: str):
@@ -318,11 +349,38 @@ def build_admin(config, store, client, vault):
             con.execute("INSERT INTO audit VALUES (?,?,?,?)", (time.time(), user, operation, fingerprint[:12]))
         return {"ok": True}
 
+    @router.post("/admin/api/spending/{operation}")
+    async def reconcile(request: Request, operation: str, value: SpendingReview):
+        user = auth(request, True)["user"]
+        if not store.reconcile_spending(operation, value.micros, user, value.reference):
+            raise HTTPException(409)
+        return {"ok": True}
+
+    @router.put("/admin/api/pool/{account}/{window}")
+    async def set_window(request: Request, account: str, window: str, value: PoolWindow):
+        user = auth(request, True)["user"]
+        if window not in {"short", "weekly"}:
+            raise HTTPException(404)
+        with store.transaction() as con:
+            known = account == "runtime" and bool(config.get("SENSENOVA_API_KEY"))
+            known = known or con.execute("SELECT 1 FROM pool WHERE account=?", (account,)).fetchone()
+            if not known:
+                raise HTTPException(404)
+            if value.until:
+                con.execute("INSERT OR REPLACE INTO pool_windows VALUES (?,?,?)", (account, window, value.until))
+            else:
+                con.execute("DELETE FROM pool_windows WHERE account=? AND name=?", (account, window))
+            con.execute("INSERT INTO audit VALUES (?,?,?,?)",
+                        (time.time(), user, "set_pool_window", f"{account} {window} {value.until}"))
+        return {"ok": True}
+
     @router.get("/admin/api/cache")
     async def cache(request: Request, q: str = ""):
         auth(request)
         rows = store.rows(
-            "SELECT * FROM cache WHERE instr(id,?) OR instr(solution,?) ORDER BY rowid DESC LIMIT 40", (q, q)
+            "SELECT cache.*, cache_transcript.enabled AS transcript_enabled FROM cache "
+            "LEFT JOIN cache_transcript ON cache_id=cache.id "
+            "WHERE instr(cache.id,?) OR instr(solution,?) ORDER BY cache.rowid DESC LIMIT 40", (q, q)
         )
         return rows
 
@@ -342,6 +400,13 @@ def build_admin(config, store, client, vault):
                 ).rowcount
             if not changed:
                 raise HTTPException(404)
+            reuse = value.action == "approve" and value.reuse_transcript
+            if value.action == "delete":
+                con.execute("DELETE FROM cache_transcript WHERE cache_id=?", (item,))
+            elif not con.execute(
+                "UPDATE cache_transcript SET enabled=? WHERE cache_id=?", (int(reuse), item),
+            ).rowcount and reuse:
+                raise HTTPException(409, "Для решения нет полной расшифровки")
             con.execute("INSERT INTO audit VALUES (?,?,?,?)",
                         (time.time(), user, "cache_" + value.action, item + " " + value.reason))
         return {"ok": True}
@@ -364,6 +429,7 @@ def build_admin(config, store, client, vault):
                 con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
             final = "done" if decision == "done" else "failed"
             con.execute("UPDATE jobs SET state=?,input=NULL,output=NULL WHERE id=?", (final, job))
+            con.execute("DELETE FROM delivery_checkpoint WHERE job=?", (job,))
             con.execute("INSERT INTO audit VALUES (?,?,?,?)", (time.time(), user, "job_" + decision, job))
         return {"ok": True}
 
@@ -396,11 +462,19 @@ output{display:block;color:#09676c;min-height:25px}label{display:block}
 <button data-save="settings">Сохранить</button> <button data-rollback="settings">Вернуть предыдущие</button></details></section>
 <section><details><summary>Модели Relay.fast</summary><textarea id="models" aria-label="Модели JSON"></textarea>
 <button data-save="models">Сохранить и сверить каталог</button></details></section>
+<section><details><summary>Сверка расходов Relay.fast</summary><div id="spending-review"></div></details></section>
 <section><details><summary>Предметные шаблоны</summary><textarea id="templates" aria-label="Шаблоны JSON"></textarea>
 <button data-save="templates">Сохранить</button> <button data-rollback="templates">Вернуть предыдущие</button></details></section>
-<section><details><summary>Ключи SenseNova</summary><div id="keys"></div><form id="key-form">
+<section><details><summary>Ключи SenseNova</summary><div id="keys"></div><form id="pool-window">
+<label>Группа ключей или runtime для ключа из окружения<input name="account" required></label>
+<label>Окно<select name="window"><option value="short">Короткое</option><option value="weekly">Недельное</option></select></label>
+<label>Блокировка до (местное время; пустое поле снимает блокировку)<input name="until" type="datetime-local"></label>
+<button>Записать окно</button></form><form id="key-form">
 <label>Группа общей квоты<input name="account" required></label><label>Название<input name="label" required></label>
-<label>Ключ<input name="secret" type="password" autocomplete="off" required></label><button>Добавить</button></form></details></section>
+<label>Ключ<input name="secret" type="password" autocomplete="off" required></label><button>Добавить</button></form><details><summary>Импорт ключей списком</summary>
+<form id="key-import"><label>Массив JSON с полями account, label и secret
+<textarea name="entries" required spellcheck="false" autocomplete="off"></textarea></label>
+<button>Импортировать</button></form></details></details></section>
 <section><details><summary>Очередь и сверка доставки</summary><div id="jobs"></div></details></section>
 <section><details><summary>База решений</summary><form id="search"><input name="q" aria-label="Поиск"><button>Найти</button></form>
 <div id="cache"></div></details></section></main><script src="/admin/ui.js" defer></script></html>"""
@@ -424,7 +498,7 @@ function perform(action) {
 }
 const pretty = value => JSON.stringify(value, null, 2);
 async function refresh() {
-  const {models, settings, templates, keys, review_jobs, ...overview} = await api('overview');
+  const {models, settings, templates, keys, review_jobs, spending_review, ...overview} = await api('overview');
   el('overview').textContent = pretty(overview);
   for (const [name,value] of Object.entries({settings,models,templates})) el(name).value = pretty(value);
   el('jobs').replaceChildren();
@@ -444,6 +518,32 @@ async function refresh() {
       row.append(button, ' ');
     }
     el('jobs').append(row);
+  }
+  el('spending-review').replaceChildren();
+  for (const item of spending_review) {
+    const row = document.createElement('form');
+    const title = document.createElement('p');
+    title.textContent = item.period + ' / ' + item.id + ' / резерв ' + item.micros + ' микродолларов';
+    const micros = document.createElement('input');
+    micros.type = 'number';
+    micros.min = '0';
+    micros.step = '1';
+    micros.required = true;
+    micros.placeholder = 'Фактическое списание в микродолларах';
+    micros.setAttribute('aria-label', micros.placeholder);
+    const reference = document.createElement('input');
+    reference.required = true;
+    reference.maxLength = 200;
+    reference.placeholder = 'Ссылка или номер строки выписки';
+    reference.setAttribute('aria-label', reference.placeholder);
+    const button = document.createElement('button');
+    button.textContent = 'Подтвердить списание';
+    row.append(title, micros, reference, button);
+    row.onsubmit = perform(async () => {
+      await api('spending/' + encodeURIComponent(item.id),'POST',{micros:Number(micros.value),reference:reference.value});
+      await refresh();
+    });
+    el('spending-review').append(row);
   }
   el('keys').replaceChildren();
   for (const item of keys) {
@@ -470,8 +570,21 @@ document.querySelectorAll('[data-save]').forEach(button => button.onclick = perf
 document.querySelectorAll('[data-rollback]').forEach(button => button.onclick = perform(async () => {
   await api('rollback/' + button.dataset.rollback,'POST'); await refresh();
 }));
+el('pool-window').onsubmit = perform(async event => {
+  const {account,window,until} = Object.fromEntries(new FormData(event.target));
+  await api('pool/' + encodeURIComponent(account) + '/' + window, 'PUT', {
+    until: until ? Math.floor(new Date(until).getTime() / 1000) : 0
+  });
+  await refresh();
+});
 el('key-form').onsubmit = perform(async event => {
   await api('keys','POST',Object.fromEntries(new FormData(event.target))); event.target.reset(); await refresh();
+});
+el('key-import').onsubmit = perform(async event => {
+  const values = JSON.parse(new FormData(event.target).get('entries'));
+  await api('keys/import','POST',values);
+  event.target.reset();
+  await refresh();
 });
 el('logout').onclick = perform(async () => { await api('logout','POST'); location.assign('/admin/login'); });
 async function search() {
@@ -487,13 +600,20 @@ async function search() {
     heading.textContent = result.title + ' / ' + item.state + ' / v' + item.version;
     solution.value = pretty(result);
     reason.placeholder = 'Причина изменения';
+    const reuse = document.createElement('input');
+    reuse.type = 'checkbox';
+    reuse.style.width = 'auto';
+    reuse.checked = item.transcript_enabled === 1;
+    const label = document.createElement('label');
+    label.append(reuse, ' Разрешить повторное использование по полной расшифровке фото');
     box.append(heading, solution, reason);
+    if (item.transcript_enabled !== null) box.append(label);
     for (const [action,label] of [['approve','Подтвердить'],['review','На проверку'],['reject','Отклонить'],['delete','Удалить']]) {
       const button = document.createElement('button');
       button.textContent = label;
       button.onclick = perform(async () => {
         if (action === 'delete' && !confirm('Удалить решение?')) return;
-        await api('cache/' + item.id,'POST',{action,reason:reason.value,solution:action === 'delete' ? null : JSON.parse(solution.value)});
+        await api('cache/' + item.id,'POST',{action,reason:reason.value,solution:action === 'delete' ? null : JSON.parse(solution.value),reuse_transcript:action === 'approve' && reuse.checked});
         await search();
       });
       box.append(button, ' ');

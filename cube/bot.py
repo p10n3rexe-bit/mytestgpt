@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import secrets
@@ -226,7 +227,7 @@ class Bot:
             con.execute("DELETE FROM jobs WHERE state='admission'")
             con.execute(
                 "UPDATE jobs SET state='resume' WHERE state='solving' AND waiting IS NOT NULL "
-                "AND id NOT IN (SELECT id FROM spending)"
+                "AND (output IS NOT NULL OR id NOT IN (SELECT id FROM spending))"
             )
             con.execute("UPDATE jobs SET state='uncertain',input=NULL WHERE state IN ('waiting','solving','delivery')")
         offset = None
@@ -264,12 +265,20 @@ class Bot:
                 self.store.run("UPDATE jobs SET state='uncertain',input=NULL WHERE id=?", (job["id"],))
             except Exception as error:
                 LOG.warning("Задание завершилось ошибкой типа %s", type(error).__name__)
-                self.store.finish(job["id"], False)
+                recorded, = self.store.rows("SELECT state,progress FROM jobs WHERE id=?", (job["id"],))
+                if recorded["state"] == "done":
+                    continue
+                if recorded["state"] == "delivery" or recorded["progress"]:
+                    self.store.run("UPDATE jobs SET state='uncertain',input=NULL WHERE id=?", (job["id"],))
+                else:
+                    self.store.finish(job["id"], False)
 
     async def process(self, job):
         job_id = job["id"]
         chat = job["chat"]
         if chat not in self.config.groups:
+            if job["progress"]:
+                raise UnknownDelivery("partial")
             self.store.finish(job_id, False)
             return
         try:
@@ -322,12 +331,12 @@ class Bot:
                     plain = "PNG сформировать не удалось. Полное решение ниже.\n\n" + plain
             missing = await self.processing_membership(job)
             if not self.authorize(job, missing):
+                if job["progress"]:
+                    raise UnknownDelivery("partial")
                 await self.status(job, LIMIT)
                 self.store.finish(job_id, False)
                 return
-            self.store.run("UPDATE jobs SET state='delivery' WHERE id=?", (job_id,))
             await self.deliver(job, plain, files)
-            self.store.finish(job_id, True)
             if missing:
                 try:
                     await self.notice(job, USED, missing)
@@ -374,8 +383,16 @@ class Bot:
         edit = {"chat_id": job["chat"], "message_id": job["waiting"]}
         reply = self.reply(job)
         parts = pngs or list(slices(plain, 2000))
-        fallback = False
-        for index, part in enumerate(parts):
+        hashes = [hashlib.sha256(part if pngs else part.encode()).hexdigest() for part in parts]
+        digest = hashlib.sha256(json.dumps([bool(pngs), hashes]).encode()).hexdigest()
+        self.store.run("INSERT OR IGNORE INTO delivery_checkpoint(job,digest) VALUES (?,?)", (job["id"], digest))
+        checkpoint, = self.store.rows("SELECT digest,cleanup FROM delivery_checkpoint WHERE job=?", (job["id"],))
+        if checkpoint["digest"] != digest or job["progress"] >= len(parts):
+            raise UnknownDelivery("delivery content changed")
+        fallback = bool(checkpoint["cleanup"])
+        for index in range(job["progress"], len(parts)):
+            part = parts[index]
+            self.store.run("UPDATE jobs SET state='delivery' WHERE id=?", (job["id"],))
             if index == 0:
                 try:
                     if pngs:
@@ -394,7 +411,7 @@ class Bot:
                     })
                 else:
                     await self.telegram.call("sendMessage", reply | {"text": part})
-            self.store.run("UPDATE jobs SET progress=? WHERE id=?", (index + 1, job["id"]))
+            self.store.record_delivery(job["id"], index + 1, index + 1 == len(parts), fallback)
         if fallback:
             try:
                 await self.telegram.call("deleteMessage", edit)

@@ -45,7 +45,15 @@ class Store:
             CREATE TABLE IF NOT EXISTS pool_windows (
                 account TEXT, name TEXT, blocked REAL, PRIMARY KEY(account,name)
             );
-            PRAGMA user_version=1;
+            CREATE TABLE IF NOT EXISTS cache_transcript (
+                cache_id TEXT PRIMARY KEY, digest TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS cache_transcript_digest ON cache_transcript(digest) WHERE enabled=1;
+            CREATE INDEX IF NOT EXISTS spending_period ON spending(period);
+            CREATE TABLE IF NOT EXISTS delivery_checkpoint (
+                job TEXT PRIMARY KEY, digest TEXT NOT NULL, cleanup INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version=2;
             COMMIT;
             """)
 
@@ -104,16 +112,63 @@ class Store:
                 "INSERT OR IGNORE INTO spending VALUES (?,?,?,'pending')", (operation, period, micros)
             ).rowcount)
 
+    def transcript_answer(self, digest):
+        matches = self.rows("""
+            SELECT cache.solution FROM cache_transcript JOIN cache ON cache.id=cache_transcript.cache_id
+            WHERE digest=? AND enabled=1 AND state='approved' LIMIT 2
+        """, (digest,))
+        return matches[0]["solution"] if len(matches) == 1 else None
+
+    def capture_answer(self, cache_id, solution, transcript):
+        with self.transaction() as con:
+            inserted = con.execute(
+                "INSERT OR IGNORE INTO cache VALUES (?,?,'review',1)", (cache_id, solution),
+            ).rowcount
+            if inserted and transcript:
+                con.execute("INSERT INTO cache_transcript (cache_id,digest) VALUES (?,?)",
+                            (cache_id, transcript))
+
+    def reconcile_spending(self, operation, micros, actor, reference):
+        with self.transaction() as con:
+            item = con.execute("SELECT micros,state FROM spending WHERE id=?", (operation,)).fetchone()
+            if not item or item["state"] not in {"pending", "estimated"}:
+                return False
+            if con.execute(
+                "SELECT 1 FROM jobs WHERE id=? AND state IN ('solving','resume')", (operation,),
+            ).fetchone():
+                return False
+            con.execute("UPDATE spending SET micros=?,state='confirmed' WHERE id=?", (micros, operation))
+            detail = json.dumps({"operation": operation, "reserved": item["micros"],
+                                 "charged": micros, "reference": reference}, ensure_ascii=False)
+            con.execute("INSERT INTO audit VALUES (?,?,?,?)", (time.time(), actor, "reconcile_spending", detail))
+            return True
+
+    def pool_blocked(self, account, now):
+        return bool(self.rows("SELECT 1 FROM pool_windows WHERE account=? AND blocked>? LIMIT 1", (account, now)))
+
+    def record_delivery(self, job, progress, final, cleanup):
+        with self.transaction() as con:
+            con.execute("UPDATE jobs SET progress=?,state='ready' WHERE id=?", (progress, job))
+            if final:
+                self._finish(con, job, True)
+            elif cleanup:
+                con.execute("UPDATE delivery_checkpoint SET cleanup=1 WHERE job=?", (job,))
+
     def finish(self, job, success):
         with self.transaction() as con:
-            if success:
-                con.execute("UPDATE quota SET state='used' WHERE job=?", (job,))
-            else:
-                con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
-            con.execute(
-                "UPDATE jobs SET state=?,input=NULL,output=NULL WHERE id=?",
-                ("done" if success else "failed", job),
-            )
+            self._finish(con, job, success)
+
+    @staticmethod
+    def _finish(con, job, success):
+        if success:
+            con.execute("UPDATE quota SET state='used' WHERE job=?", (job,))
+        else:
+            con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
+        con.execute("DELETE FROM delivery_checkpoint WHERE job=?", (job,))
+        con.execute(
+            "UPDATE jobs SET state=?,input=NULL,output=NULL WHERE id=?",
+            ("done" if success else "failed", job),
+        )
 
     def disk_bytes(self):
         return sum(item.stat().st_size for item in self.directory.iterdir() if item.is_file())
