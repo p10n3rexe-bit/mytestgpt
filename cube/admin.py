@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import telegram_id
+from .school import REGISTRY
 from .solver import Answer, SUBJECTS
 
 ISSUER = "https://oauth.telegram.org"
@@ -231,8 +232,16 @@ def build_admin(config, store, client, vault):
         return {
             "settings": store.kv("settings", Settings().model_dump()),
             "groups": [{"id": group, "grade": grade} for group, grade in config.groups.items()],
-            "channels": {str(grade): store.kv(f"channel_diagnostic_{channel.id}", {})
-                         for grade, channel in config.channels.items()},
+            "channels": {str(grade): {
+                "poll": store.kv(f"channel_diagnostic_{channel.id}", {}),
+                "event": store.kv(f"channel_event_{channel.id}", {}),
+            } for grade, channel in config.channels.items()},
+            "strikes": store.rows("SELECT user,count,banned_at FROM strikes ORDER BY banned_at DESC,count DESC LIMIT 100"),
+            "strike_events": store.rows(
+                "SELECT user,channel,date,update_id,reason FROM strike_events ORDER BY date DESC,update_id DESC LIMIT 100",
+            ),
+            "subject_registry": {key: item["name"] for key, item in REGISTRY.items()},
+            "access_denials": store.rows("SELECT day,reason,count FROM access_metrics ORDER BY day DESC LIMIT 50"),
             "diagnostics": config.diagnostics,
             "jobs": store.rows("SELECT state, COUNT(*) AS count FROM jobs GROUP BY state"),
             "review_jobs": store.rows(
@@ -292,7 +301,10 @@ def build_admin(config, store, client, vault):
     @router.put("/admin/api/templates")
     async def templates(request: Request, value: dict[str, str]):
         user = auth(request, True)["user"]
-        if any(key not in SUBJECTS or len(text) > 4000 for key, text in value.items()):
+        allowed = {*SUBJECTS, "identity", "welcome",
+                   *(f"{subject}/{grade}" for subject in REGISTRY for grade in range(7, 12))}
+        if any(key not in allowed or len(text) > (2000 if key in {"identity", "welcome"} else 4000)
+               for key, text in value.items()):
             raise HTTPException(422)
         return replace("templates", value, user)
 

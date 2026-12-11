@@ -60,7 +60,7 @@ class Telegram:
         return bytes(data)
 
 
-def mention_text(message, username):
+def mention_text(message, username, after=False):
     text = message.get("text", message.get("caption", ""))
     entities = message.get("entities", []) if "text" in message else message.get("caption_entities", [])
     encoded = text.encode("utf-16-le")
@@ -76,6 +76,8 @@ def mention_text(message, username):
             spans.append((start, end))
     if not spans:
         return None
+    if after:
+        return encoded[min(spans)[1]:].decode("utf-16-le").strip()
     for start, end in sorted(set(spans), reverse=True):
         encoded = encoded[:start] + encoded[end:]
     return encoded.decode("utf-16-le").strip()

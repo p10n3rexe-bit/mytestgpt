@@ -1,0 +1,367 @@
+{
+  "mathematics": {
+    "name": "Математика",
+    "aliases": [
+      "математика",
+      "матеша",
+      "матем"
+    ],
+    "versions": {
+      "7": "048b364005567b42cd8afeb7aa1e30c750c634fe9108d07af7e9682651bad4bd",
+      "8": "44d4e9d2ccf6e9c7ba352799ac55694909063e9727a364ddf07ddfa4c796d10c",
+      "9": "a23cf84731467f30a3ca4ff000f1b89d24cd7237fee47b59f4f51acc80080ee9",
+      "10": "c1e8572624c49e7dd7a037d0750b7837289e02273601449862e6cc8ef6b30b21",
+      "11": "35dd0c2feb4f908a6ed00aa3287103f6e89a18ee67e31dc66b64274492ce5dfc"
+    }
+  },
+  "algebra": {
+    "name": "Алгебра",
+    "aliases": [
+      "алгебра",
+      "алгеб"
+    ],
+    "versions": {
+      "7": "12a18b4b6ca17b8665169756c35526a5a5c8b74dcd33ee2fabd153cf725770e2",
+      "8": "645932d1310fc1c8902b8fa7ac210f6090a943950f53e53a792d67b030d83289",
+      "9": "d412d6e341ab0558c03ff3265f889fbd63ced69acf07f05afef66a80d8b86bb5",
+      "10": "a1bd589c7c8a84bc539821553ef7891c5fed6545c781f572283c5470f7bf5c97",
+      "11": "723168896b849e3ea096a9ab9d53a3adaea2ef05f06dd176e44f0a1a6ff44b25"
+    }
+  },
+  "geometry": {
+    "name": "Геометрия",
+    "aliases": [
+      "геометрия",
+      "геом"
+    ],
+    "versions": {
+      "7": "ffbb93ca4bbf5725c8b1933cf4bbb6bf2f6a82cab7093e0d3bd4d5816234e939",
+      "8": "9ae1092ea6c19eff436f3bc6ac85328adeb190fff32d8be4fe3e81effaf4dfc7",
+      "9": "b5433d4ff99fb8bbd48164838740f4058f35b44e61698626c02e89363afc43c7",
+      "10": "5accb7c9b456f1e84744d6fafd6c6d8c632df3937f94f92290161bd030517367",
+      "11": "054d5aa25c5028be93ccd1a43b5c4a52bc9b21383f2fbb72ccb46ec2fef138ca"
+    }
+  },
+  "physics": {
+    "name": "Физика",
+    "aliases": [
+      "физика",
+      "физ"
+    ],
+    "versions": {
+      "7": "00dd5a322fa7d550b98a449c319aefe099982f241c0060240ff399d5f113942b",
+      "8": "da3c6667a4f8c2ea350b83cce4364b8e79c027ddb17e08ed4479dd02c9955bc6",
+      "9": "0322eb4a92dff335dd1185935461538f934331508598afa486d4e555749e99c7",
+      "10": "e5d05bb0a029feada6274fdb3bc45b94aee9fe079ef7a68031d700bba1aa2314",
+      "11": "95e50bd08bbdfd4c06e039552ab5d1439696a99020b9a07cc7f68b73b9df352b"
+    }
+  },
+  "chemistry": {
+    "name": "Химия",
+    "aliases": [
+      "химия",
+      "хим"
+    ],
+    "versions": {
+      "7": "63742a4b9e8bc14cd39663d8e691fd9764b330561f30154ca512bad908270c5d",
+      "8": "454c71824ab6813789acc52909f211dd395bfd9c6a215664affa9d88f61076bd",
+      "9": "458cf781891d8dc1bff30d15e7fe5d199288cc57d299a0751078c42b0451c644",
+      "10": "f6e250737e00b9b074dac6e8a6adc5487bd8d9010cb4a6c051cb3464ba690ad0",
+      "11": "896784bf3665f2cf6260603ce700614c6c75d37b45251e976871a19d43205179"
+    }
+  },
+  "biology": {
+    "name": "Биология",
+    "aliases": [
+      "биология",
+      "био"
+    ],
+    "versions": {
+      "7": "e4819bfa7d4d0b697aa84a1ed768cf336baf35f0d35e24c6b02aa000f4baa8df",
+      "8": "7f062abef195012a1e6ef6595339f44f8dfef66c290a6442b398436223f6e26c",
+      "9": "f072a7f932b26be2706ac9ac782c815a09623d1f9de820461dbdfda5a836e2c3",
+      "10": "3ab0e9241fed622946bd47bf9eee68108549d4096d581dc8ca8e880753e82fd5",
+      "11": "e9704622a84b88afdc445a70ba516baf9bcef7b565a7035dea712f3d62505907"
+    }
+  },
+  "geography": {
+    "name": "География",
+    "aliases": [
+      "география",
+      "гео"
+    ],
+    "versions": {
+      "7": "51592ae173dad0b1ca3068e61738490cd7de6c04b2227bfc6eb5aa37177b5ae9",
+      "8": "327696df341f5cbfc6b4ae6f3bea2ad50038d82b97564ca0cbee58a8f34f1e59",
+      "9": "8e19d7e66407bf575e64dca582f5fc3cd960ab1b2dae96f10e2cbe5379f0c827",
+      "10": "5318e990c40a9b2dd6dff27069c2cdd1c815bef50dc78bb280de15d534855ec9",
+      "11": "412d799e84db4ffd9fe9f1f4b0ef9f7f58aaa88d31f562ba430a9017fbc6a3ff"
+    }
+  },
+  "history": {
+    "name": "История",
+    "aliases": [
+      "история",
+      "истор"
+    ],
+    "versions": {
+      "7": "cbe2c7882fb5dc96d498e56358f828ca97e9c3c6f9739a5b5ba0087a2a55beb1",
+      "8": "00e4d7b83c92322cdc3853c99ea859945671baeef036cc51015d3abfeef21346",
+      "9": "d6b0a0a978b41f7e784c8b79c21f7823af56c259fbf3e49b68ea77d7b29e2367",
+      "10": "cd612b1952c174a4373dbeb9ef014b24a9e3120a0404ddbf274111a1d408297d",
+      "11": "c83e2c02cdb4353116a036b99547b6c91ada112d59c298df306c340e1da7ff9e"
+    }
+  },
+  "history_belarus": {
+    "name": "История беларуси",
+    "aliases": [
+      "история беларуси",
+      "история рб",
+      "история белоруссии",
+      "гісторыя беларусі"
+    ],
+    "versions": {
+      "7": "2d3aeb9cad570283bccd2cc1c6accb53f002a8f6eda380c1587c542da8c8b578",
+      "8": "60e263f474c39bf69a3de3cf0dd5c35ee14cc86fd9d96ade0750f8cc95b0e78f",
+      "9": "e0e061a7485e2b94f84f370eeed5b8d9c95b13da009a3ec56aa630ab181b8772",
+      "10": "d55b4233986084e48f2e200e4add95e7287298696106dd3e117b5be7b3b251c8",
+      "11": "991ea9f3c169599b30fd798666ec7300132537c18f7dfb50d5dfa4e7f5fe61d6"
+    }
+  },
+  "world_history": {
+    "name": "Всемирная история",
+    "aliases": [
+      "всемирная история",
+      "всеобщая история",
+      "история мира",
+      "сусветная гісторыя"
+    ],
+    "versions": {
+      "7": "2fedc56764901b123344b66b9f2e783859ca16642e362a106780df9f1fdbfb5b",
+      "8": "3c3edb071cc9a2f61020e9f794c9d4a4daf4e4641f73f20ea6983bc64f59802c",
+      "9": "11ba897bc1af3f32fff52c39977d1f2a2915c0fcdf81ce132cb1107c309d694c",
+      "10": "6ecc1ba2a39644167fd5e7c9c079d14f8369b827d68665198bf91480ebbff897",
+      "11": "cc75d83f9d7116b4ae1317cf65f0a8f28b043d27668897f637aa64632de3cef6"
+    }
+  },
+  "social_studies": {
+    "name": "Обществоведение",
+    "aliases": [
+      "обществоведение",
+      "обществознание",
+      "общество"
+    ],
+    "versions": {
+      "7": "563060bcba93e86dcf83cc9f3f8ede6ce9a427f5e8043e6a1916467513d20295",
+      "8": "1546bece0c0db4b7440d752e3e404fb359010b75c6698f8c258b9a20b81e643a",
+      "9": "db6180547ca5a6f30f49e0ed551055ade4ef23e10b41aa6ce51186f8221c0b3b",
+      "10": "e9bd8b1ca2111e6e22587273360232310240f3c7ba78769ce7ca96dab9aa4110",
+      "11": "22256164edeb3996a6fa576fbc9bb84452a15f9e88b111ce99d962a34215d2cb"
+    }
+  },
+  "russian_language": {
+    "name": "Русский язык",
+    "aliases": [
+      "русский язык",
+      "русский",
+      "рус яз",
+      "рус. яз."
+    ],
+    "versions": {
+      "7": "010dc09df1fada5bf3e8a506c7027a298a7fc922960b20553504f356f1739318",
+      "8": "7e2b6b68cf3228626f198a9f56a9985963d82311217db44cea40738ce58af0e6",
+      "9": "b506de8d5cf467168c7241aacd6283c750aa1add981e72bdda3d6f508804b2e2",
+      "10": "00363e2cac7f57f326a67b14d2674e87179564c4d5c16d0ef8d36c0576c343b6",
+      "11": "e8cc8768d4b0c2101144d8dfb06f3f8dbfac34f004e294fe69120a64baaf0088"
+    }
+  },
+  "russian_literature": {
+    "name": "Русская литература",
+    "aliases": [
+      "русская литература",
+      "рус литература",
+      "руслит",
+      "русская лит"
+    ],
+    "versions": {
+      "7": "599d0a4af19754ba0d45a9fa6ab128be40048ad895918278afe5f3ec4bfbe54e",
+      "8": "5ea9e20510224c069f04e0ecbf36f2e7082228e06c15bbca00124ac70c6f2cdb",
+      "9": "5eeeaadf3a8b107b74fb95c13541306a0e8fac0a7b9ac1a330f58590459ee453",
+      "10": "e8f74c4a5f21c2ac24eff34f5811280503a45429fa448ca5d32be0f148e98ea1",
+      "11": "9a8ea39fbf465319d683b1d6aeef2a8d0dc0d172a25a84b7af444d061e33471c"
+    }
+  },
+  "belarusian_language": {
+    "name": "Белорусский язык",
+    "aliases": [
+      "белорусский язык",
+      "белорусский",
+      "беларуская мова",
+      "бел мова",
+      "бел м"
+    ],
+    "versions": {
+      "7": "d901d1f69aa93a938c9bffa95d1d63dda15df334b3e132ccde8d44f9594abbd4",
+      "8": "25a675e2cc0ad6063e81310720fbed22e7d3fbd83f8d77ba022a3ed527c50861",
+      "9": "396ea808c0004eb3a5dc3a352e099efde89b389a0e9e5753b8b1ef8f7ac006de",
+      "10": "8a1e9fa2262013da6ace70be6b8d096d7ce43603742d16b1ab79cf447340ec6a",
+      "11": "bd75980f93883c4b7583d3427801ccf93c2407417ae8839a4c00de762abfe85f"
+    }
+  },
+  "belarusian_literature": {
+    "name": "Белорусская литература",
+    "aliases": [
+      "белорусская литература",
+      "беларуская літаратура",
+      "бел литература",
+      "беллит",
+      "бел літ"
+    ],
+    "versions": {
+      "7": "da65f348d0205ee800884c11c6e5540ae0d0bdf722991a785fa46506cda81a4b",
+      "8": "90cc41d271ab5445b1657df8489e47d4f7d4d4243165f095a9c5fce360ec8a7d",
+      "9": "616a3cc052db6518cb4808028bc7a172c26438b929caa6742cb6166ab62b8a97",
+      "10": "3d2f286d96a0b078d9494d69446307cf5e2c07d761e208d11bf431e49b94b164",
+      "11": "5a0789bb22793c9f209fa669bb19069bdb7c0def5ff590cd83cb5e0916164f14"
+    }
+  },
+  "foreign_language": {
+    "name": "Иностранный язык",
+    "aliases": [
+      "иностранный язык",
+      "иностранный",
+      "ин яз"
+    ],
+    "versions": {
+      "7": "9b27d2b1e625734ea7e0c01b21eecf96b93d4e9290e6e11e0a0adcf3f1b0751f",
+      "8": "0e829744a9e5f7f85dceaaeab5aa229b8e25d8839f0b0bbd9bc2e34948054ac2",
+      "9": "9cb70c4235e52401b44f10815d5f94759b98bd7e27e2b8bd6fd0fd0685279e87",
+      "10": "f69d79b58e330b68a94c8490f2a05c6d1b5aa9ff6191c5520eff5285c55ab15f",
+      "11": "1e23772e42b3afc14545e3a33959ffd8fbd72df23329a027f4434e99a7e83872"
+    }
+  },
+  "english": {
+    "name": "Английский язык",
+    "aliases": [
+      "английский язык",
+      "английский",
+      "англ",
+      "english"
+    ],
+    "versions": {
+      "7": "b7670762684e9753d9163c9a43badcd28356c857510289f7c7053a201d647f38",
+      "8": "0a1e30b7f5e43cc1726286fb09f6e13dc03655f12bd8e6771780fb7e31fe5ba6",
+      "9": "1254b2435cedf612dfe6b88d4f8790e30239dd9abc8f7ff46429fd1481eaa76f",
+      "10": "0ca42a3173e31a6ae578b2fe2f271c12161bbd2d20e82b25b652226d391f7a24",
+      "11": "960d252293e6126f8a3decc92148606cd10f3bf041d4e4fc9699b6f6247a5911"
+    }
+  },
+  "german": {
+    "name": "Немецкий язык",
+    "aliases": [
+      "немецкий язык",
+      "немецкий",
+      "нем яз",
+      "deutsch"
+    ],
+    "versions": {
+      "7": "6a837122e4e7d15849661f6c9bffd6656d94ebae53bdb58bd57421f1f3bcba9a",
+      "8": "71f2a71af22fa2eb887f910084f24f1ba15039e24710b9efb6dbec8564eaba06",
+      "9": "a95e40439ecc07669b6e3e1d1cbae2069534fdc0b2358739d72530fa2c58b7c2",
+      "10": "f301d106b87b5bb38ff4a63e2372ed723afd7dfa7e9a48a880229234e9f009d0",
+      "11": "502f71194a2d618d0a26a970c9555bdf5ca213a5eaece646603929e70d8e81f5"
+    }
+  },
+  "french": {
+    "name": "Французский язык",
+    "aliases": [
+      "французский язык",
+      "французский",
+      "франц",
+      "français"
+    ],
+    "versions": {
+      "7": "ef1bb6c1968b2a341a7dcad27988cedb8e808ea4aa54432c2b81f81a4453d92d",
+      "8": "05b823ebe4828626c2023f50d75ea4fa6c85135bac3e87813a4e3bcd7ab3cf67",
+      "9": "e70a7eb7502cc231eeba189677c522087da65fd8739b51097a6c8db89bd60a99",
+      "10": "ac5a2ce18516d816ee5485c1b885e0b5f7781304d1175508b62d2fa567108cbc",
+      "11": "9bd1e9ec6689684598dbd0e741c6b8d627af332ac5ab0440904c05a03fd6dd36"
+    }
+  },
+  "informatics": {
+    "name": "Информатика",
+    "aliases": [
+      "информатика",
+      "инфа",
+      "ит"
+    ],
+    "versions": {
+      "7": "c9b07fd472fe48a01292fe79e3c08432a1224fb0d1619fcdf663f5d3e6ad68d6",
+      "8": "4b74040857e273a83f9b82cc8fc2190971e7649261bfae4740bcee09f617a75a",
+      "9": "42165f904961451e117a685d4ada66827c951c59296a452c797aed97637557df",
+      "10": "ab8942ea5056a87d2d7d7872e28634c16e7d74089fb722db3d818196544d9a9e",
+      "11": "a0224c5086e50df73ba2b39622b84e31135f871870806687d3c8bc846b6d55c4"
+    }
+  },
+  "astronomy": {
+    "name": "Астрономия",
+    "aliases": [
+      "астрономия",
+      "астроном"
+    ],
+    "versions": {
+      "7": "e91016ff1e7fd02934b3672beeb855d757b629a15157f01b94ebf9368390aedd",
+      "8": "8865d91b71243144d7c01a713d2984fb6a1ef3d7a20660bce3f3da3f3a3caa7e",
+      "9": "64c95bcc90e94b0a0219f26956f21ee14674dbb7486a82b47fa7272777587531",
+      "10": "6c699544acdecd327c714df1df5e40a89f1127013b2473a4f416164e704b7082",
+      "11": "a90bc144237dea696aeb496bd79965d36c93260279878c9e3d7c71e566f022b0"
+    }
+  },
+  "technical_drawing": {
+    "name": "Черчение",
+    "aliases": [
+      "черчение",
+      "черч",
+      "чарчэнне"
+    ],
+    "versions": {
+      "7": "a29e60319ba17a3262d8346b6efcc7a84ecfde499b5ec6b77121d7b316252f9a",
+      "8": "97ac83752b235e5da89e6af7d57e3b02fff4570c0135bc68766256a8ac213230",
+      "9": "12f80cba0e88499fd35c094a6255dc5d24b4b778be6950cf6d5ef5fe7ae1fadf",
+      "10": "040f9bec94b90f401302879302b6a66df0db5c3954e74d6e41bfc4a11cdf3a4d",
+      "11": "17336f1aba202540ede3e43a53df9ed1a40f8ebeff9ae5509ac6ddba222c8278"
+    }
+  },
+  "labor": {
+    "name": "Трудовое обучение",
+    "aliases": [
+      "трудовое обучение",
+      "труд",
+      "технология",
+      "працоўнае навучанне"
+    ],
+    "versions": {
+      "7": "a633741c49650dc317c212813f8b1a68b8fc9773a5db5a3239946c2eb81c77bc",
+      "8": "4ece58869947d5e44c905784e824bff50e5c4c34f6221d6f5e9ee5f954f50b99",
+      "9": "81709142c5de7ce525c2728f3bafe6fc9e0d3e9b22f2c7b7083933089965e1fb",
+      "10": "77ad6501a1183d71d704daaab3bf9ac0164936d58ee665e10d1afcea179cefb6",
+      "11": "6722fdd79bed5173fe06323f7f7d34bdc9519d14368952be0e67264e638f7307"
+    }
+  },
+  "life_safety": {
+    "name": "ОБЖ",
+    "aliases": [
+      "обж",
+      "основы безопасности жизнедеятельности",
+      "абж",
+      "основы безопасности"
+    ],
+    "versions": {
+      "7": "6b8593913064df5e64572081d28c2ea37ce555b8a5791c6e83cfb053cc4ad83d",
+      "8": "29bf8e416937f9f7ffc2b8bc98fc672634c7d21b16c10c2df2b03135f9316427",
+      "9": "b1f68385c31a813ecb80cf7c9c038786754bb1b8ac5690dc29a9cc68cd5d43c9",
+      "10": "f832fc1623beb48116e151abcb85d390f30e3728e21ba7c1b0b28d6c49f16227",
+      "11": "003ca831bb8e1fe2d001914942f8af0bc1c00c7ef345e3164a65e1ebbc613188"
+    }
+  }
+}

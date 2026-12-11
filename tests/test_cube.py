@@ -611,3 +611,266 @@ def test_delivery_continues_after_confirmed_part_without_duplicate(tmp_path, mon
     assert service.store.rows("SELECT progress,state FROM jobs") == [{"progress": 2, "state": "done"}]
     assert service.store.rows("SELECT state FROM quota") == [{"state": "used"}]
     assert not service.store.rows("SELECT * FROM delivery_checkpoint")
+
+
+def membership_update(number, channel, old, new, actor=50, stamp=None, kind="chat_member"):
+    return {"update_id": number, kind: {
+        "chat": {"id": channel, "type": "channel"}, "date": stamp or 1000 + number,
+        "from": {"id": actor}, "old_chat_member": {"status": old, "user": {"id": 50}},
+        "new_chat_member": {"status": new, "user": {"id": 50}},
+    }}
+
+
+def test_strikes_only_for_confirmed_voluntary_departure(tmp_path):
+    service = bot(tmp_path)
+    service.telegram.left.add(-900)
+
+    async def scenario():
+        await service.missing(-1001, 50)
+        assert not service.store.rows("SELECT * FROM strikes")
+        await service.handle(membership_update(1, -900, "member", "kicked", actor=999))
+        await service.handle(membership_update(2, -900, "left", "member"))
+        await service.handle(membership_update(3, -900, "member", "left"))
+        await service.handle(membership_update(3, -900, "member", "left"))
+        await service.handle(membership_update(4, -900, "member", "left"))
+        await service.handle(membership_update(5, -900, "left", "member", stamp=1002))
+        assert service.store.rows("SELECT count,banned_at FROM strikes") == [{"count": 1, "banned_at": None}]
+        await service.handle(membership_update(6, -907, "member", "left"))
+        await service.handle(membership_update(7, -900, "left", "member"))
+        await service.handle(membership_update(8, -900, "member", "left"))
+        await service.handle(membership_update(9, -900, "left", "member"))
+        assert service.store.rows("SELECT count,banned_at FROM strikes") == [{"count": 3, "banned_at": 1008}]
+        assert len(service.store.rows("SELECT update_id FROM strike_events")) == 3
+        service.telegram.calls.clear()
+        await service.handle({"update_id": 10, "message": message(chat=-1002)})
+        assert [method for method, _ in service.telegram.calls] == ["sendMessage"]
+        assert "Страйки: 3/3" in service.telegram.calls[0][1]["text"]
+        assert service.solver.calls == 0
+
+    asyncio.run(scenario())
+    assert Store(tmp_path).rows("SELECT count FROM strikes") == [{"count": 3}]
+
+
+def test_ban_before_queued_job_execution(tmp_path):
+    service = bot(tmp_path)
+
+    async def scenario():
+        await service.handle({"update_id": 10, "message": message(photo=True)})
+        job, = service.store.rows("SELECT * FROM jobs")
+        for number, old, new in [(1, "member", "left"), (2, "left", "member"), (3, "member", "left"),
+                                 (4, "left", "member"), (5, "member", "left")]:
+            await service.handle(membership_update(number, -900, old, new))
+        service.telegram.calls.clear()
+        await service.process(job)
+
+    asyncio.run(scenario())
+    assert service.solver.calls == 0
+    assert [method for method, _ in service.telegram.calls] == ["sendMessage"]
+    assert "заблокирован бессрочно" in service.telegram.calls[0][1]["text"]
+
+
+def test_welcome_deduplication_and_html(tmp_path):
+    service = bot(tmp_path)
+    chat = {"id": -1001, "type": "supergroup"}
+    user = {"id": 50, "first_name": "<Маша>"}
+    joined = {"update_id": 20, "message": {
+        "chat": chat, "date": 2000, "new_chat_members": [user, {"id": 99, "is_bot": True}],
+    }}
+    alt = membership_update(21, -1001, "left", "member", stamp=2001)
+    alt["chat_member"]["chat"] = chat
+    left = {"update_id": 22, "message": {"chat": chat, "date": 2002, "left_chat_member": user}}
+
+    async def scenario():
+        for event in (joined, alt, joined, left):
+            await service.handle(event)
+        await service.handle({"update_id": 23, "message": joined["message"] | {"date": 2003}})
+
+    asyncio.run(scenario())
+    assert [method for method, _ in service.telegram.calls] == ["sendMessage", "sendMessage"]
+    first = service.telegram.calls[0][1]
+    assert '&lt;Маша&gt;' in first["text"] and "tg://user?id=50" in first["text"]
+    assert len(first["reply_markup"]["inline_keyboard"]) == 2
+
+
+def test_welcome_channel_rights_diagnostic(tmp_path):
+    service = bot(tmp_path)
+    asyncio.run(service.handle(membership_update(1, -900, "administrator", "member", kind="my_chat_member")))
+    assert service.store.kv("channel_event_-900")["administrator"] is False
+    assert service.telegram.calls == []
+
+
+def test_identity_and_command_without_work_do_not_enqueue_or_charge(tmp_path):
+    service = bot(tmp_path)
+    service.telegram.left.add(-900)
+
+    async def scenario():
+        for seq, request in enumerate(("кто ты", "ФИЗИКА", "расскажи анекдот"), 1):
+            incoming = message(number=seq)
+            incoming["text"] = "@CUBEBOT " + request
+            incoming["entities"][0]["offset"] = 0
+            await service.handle({"update_id": seq, "message": incoming})
+
+    asyncio.run(scenario())
+    replies = [data["text"] for method, data in service.telegram.calls if method == "sendMessage"]
+    assert "Мы — команда Cube LLM" in replies[0]
+    assert "Отправьте условие" in replies[1]
+    assert "не относится" in replies[2]
+    assert not service.store.rows("SELECT * FROM quota")
+    assert service.solver.calls == 0
+
+
+def test_all_subject_templates_and_longest_command():
+    from cube.school import REGISTRY, command, template
+
+    files = [template(subject, grade) for subject in REGISTRY for grade in range(7, 12)]
+    assert len(files) == len(set(files)) == 120
+    assert "Класс: 7" in template("physics", 7)
+    assert "Класс: 11" in template("physics", 11)
+    assert command("ИСТОРИЯ   БЕЛАРУСИ — объясни") == ("history_belarus", "объясни")
+    assert command("Это физика без команды")[0] is None
+    assert command("физический опыт")[0] is None
+
+
+def test_school_scope_mixed_filters_before_paid(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from cube.school import Lesson
+    from cube.solver import Analysis, ScopeItem
+
+    selected = Lesson(7, None, {}, "CubeBot")
+    analysis = Analysis(scope_status="mixed", scope_reason_code="mixed_content", items=[
+        ScopeItem(index=0, status="in_scope"), ScopeItem(index=1, status="out_of_scope"),
+    ], tasks=[
+        Task(subject="physics", grade=11, difficulty=4, extracted_condition="Школьное условие", visual_required=False),
+        Task(subject="other", difficulty=1, extracted_condition="Посторонний запрос", visual_required=False),
+    ])
+
+    async def scenario():
+        async with httpx.AsyncClient() as client:
+            solver = Solver(config(), Store(tmp_path), client)
+            solver.analysis = AsyncMock(return_value=analysis)
+            solver.paid = AsyncMock(return_value=answer())
+            solver.verify = AsyncMock()
+            access = AsyncMock()
+            solved, question = await solver.solve("mixed", "Посторонний запрос", [], selected, access)
+            assert question is None and solved.grade == 7 and "пропущены" in solved.topic
+            args = solver.paid.await_args.args
+            assert args[1] == "Школьное условие" and args[3].tasks[0].grade == 7
+            assert len(args[3].tasks) == 1 and access.await_count == 3
+
+    asyncio.run(scenario())
+
+
+def test_school_cache_partitions_by_grade_and_subject(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from cube.school import Lesson
+    from cube.solver import Analysis
+
+    store = Store(tmp_path)
+    seventh = Lesson(7, "physics", {}, "CubeBot")
+    eleventh = Lesson(11, "physics", {}, "CubeBot")
+    text = "Почему тела имеют инерцию?"
+    key = identity(seventh.partition() + ":" + identity(text, []), [])
+    store.run("INSERT INTO cache VALUES (?,?,'approved',1)", (key, answer().model_dump_json()))
+
+    async def scenario():
+        async with httpx.AsyncClient() as client:
+            solver = Solver(config(), store, client)
+            solver.analysis = AsyncMock(return_value=Analysis(
+                scope_status="out_of_scope", scope_reason_code="unrelated",
+                tasks=[Task(subject="other", difficulty=1, extracted_condition=text, visual_required=False)],
+            ))
+            solver.paid = AsyncMock(side_effect=AssertionError("unexpected paid call"))
+            assert (await solver.solve("hit", text, [], seventh))[0]
+            assert solver.analysis.await_count == 0
+            result, reason = await solver.solve("miss", text, [], eleventh)
+            assert result is None and "не относится" in reason
+            assert solver.analysis.await_count == 1
+
+    asyncio.run(scenario())
+
+
+def test_third_strike_during_multipart_delivery_stops_remaining_pages(tmp_path, monkeypatch):
+    service = bot(tmp_path, "png")
+    call = service.telegram.call
+
+    async def exit_after_first_page(method, data=None, files=None):
+        response = await call(method, data, files)
+        if method == "editMessageMedia":
+            for number, old, new in [(2, "member", "left"), (3, "left", "member"), (4, "member", "left"),
+                                     (5, "left", "member"), (6, "member", "left")]:
+                await service.handle(membership_update(number, -900, old, new))
+        return response
+
+    monkeypatch.setattr(service.telegram, "call", exit_after_first_page)
+    asyncio.run(run_one(service, message()))
+    assert not any(method == "sendDocument" for method, _ in service.telegram.calls)
+    assert service.store.rows("SELECT count FROM strikes") == [{"count": 3}]
+    assert service.store.rows("SELECT state,progress FROM jobs") == [{"state": "failed", "progress": 1}]
+
+
+def test_subject_template_reaches_first_call_and_server_grade_overrides_request(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from cube.school import Lesson
+    from cube.solver import Analysis
+
+    analyses = Analysis(scope_status="in_scope", scope_reason_code="school_task", subject_id="physics",
+                        grade=11, answer=answer(), tasks=[
+        Task(subject="physics", grade=11, difficulty=2, extracted_condition="Что такое сила?", visual_required=False),
+    ])
+
+    async def scenario():
+        async with httpx.AsyncClient() as client:
+            solver = Solver(config(), Store(tmp_path), client)
+            solver.sense_request = AsyncMock(return_value=analyses)
+            for grade in (7, 11):
+                lesson = Lesson(grade, "physics", {}, "CubeBot")
+                result, question = await solver.solve(f"grade-{grade}", "Объясни, как для класса 11", [], lesson)
+                assert question is None and result.grade == grade and result.subject == "physics"
+            prompts = [call.args[0] for call in solver.sense_request.await_args_list]
+            assert "Класс: 7" in prompts[0] and "Класс: 11" in prompts[1]
+            assert prompts[0] != prompts[1]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("text,subject", [
+    ("Объясни строение репродуктивной системы человека", "biology"),
+    ("Что получится при реакции кислоты с основанием?", "chemistry"),
+    ("Разбери причины войны по главе учебника", "history"),
+    ("Что такое радиация и как она измеряется?", "physics"),
+    ('Переведи «кто ты?» на английский', "english"),
+    ("Как распознать фишинг и защитить пароль? Учебный доклад", "informatics"),
+])
+def test_school_examples_go_to_contextual_classifier(text, subject):
+    from cube.school import Lesson, local_response
+    from cube.solver import Analysis
+
+    assert local_response(text, "CubeBot", {}) is None
+    outcome = Analysis(scope_status="in_scope", scope_reason_code="school_task", subject_id=subject, tasks=[
+        Task(subject=subject, difficulty=2, extracted_condition=text, visual_required=False),
+    ])
+    permitted, reply, mixed = Solver.school_scope(outcome, Lesson(8, subject, {}, "CubeBot"))
+    assert not reply and not mixed and permitted.tasks[0].grade == 8
+
+
+def test_unsubscribe_after_queue_replaces_waiting_with_subscription_buttons(tmp_path):
+    service = bot(tmp_path)
+
+    async def scenario():
+        service.store.reserve_quota(50, service.day(), "previous")
+        service.store.settle_quota("previous", True)
+        await service.handle({"update_id": 45, "message": message(photo=True)})
+        job, = service.store.rows("SELECT * FROM jobs")
+        service.telegram.left.add(-907)
+        await service.handle(membership_update(46, -907, "member", "left"))
+        await service.process(job)
+
+    asyncio.run(scenario())
+    assert service.solver.calls == 0
+    assert not any(method == "download" for method, _ in service.telegram.calls)
+    edit, = [payload for method, payload in service.telegram.calls if method == "editMessageText"]
+    assert edit["reply_markup"]["inline_keyboard"][0][0]["text"] == "Канал 7 класса"
+    assert service.store.rows("SELECT state FROM quota") == [{"state": "used"}]

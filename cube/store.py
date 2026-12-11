@@ -53,7 +53,25 @@ class Store:
             CREATE TABLE IF NOT EXISTS delivery_checkpoint (
                 job TEXT PRIMARY KEY, digest TEXT NOT NULL, cleanup INTEGER NOT NULL DEFAULT 0
             );
-            PRAGMA user_version=2;
+            CREATE TABLE IF NOT EXISTS membership (
+                channel INTEGER, user INTEGER, date INTEGER DEFAULT 0, update_id INTEGER DEFAULT -1,
+                present INTEGER, PRIMARY KEY(channel,user)
+            );
+            CREATE TABLE IF NOT EXISTS strikes (
+                user INTEGER PRIMARY KEY, count INTEGER NOT NULL CHECK(count BETWEEN 0 AND 3), banned_at INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS strike_events (
+                channel INTEGER, user INTEGER, date INTEGER, update_id INTEGER PRIMARY KEY,
+                reason TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS welcomes (
+                chat INTEGER, user INTEGER, date INTEGER, present INTEGER, source TEXT,
+                PRIMARY KEY(chat,user)
+            );
+            CREATE TABLE IF NOT EXISTS access_metrics (
+                day TEXT, reason TEXT, count INTEGER, PRIMARY KEY(day,reason)
+            );
+            PRAGMA user_version=3;
             COMMIT;
             """)
 
@@ -142,6 +160,10 @@ class Store:
                                  "charged": micros, "reference": reference}, ensure_ascii=False)
             con.execute("INSERT INTO audit VALUES (?,?,?,?)", (time.time(), actor, "reconcile_spending", detail))
             return True
+
+    def count_access_denial(self, day, reason):
+        self.run("""INSERT INTO access_metrics VALUES (?,?,1)
+            ON CONFLICT(day,reason) DO UPDATE SET count=count+1""", (day, reason))
 
     def pool_blocked(self, account, now):
         return bool(self.rows("SELECT 1 FROM pool_windows WHERE account=? AND blocked>? LIMIT 1", (account, now)))

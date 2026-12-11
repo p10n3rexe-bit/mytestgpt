@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import secrets
@@ -7,7 +8,9 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .membership import Banned, banned, channel_event, mark_bot_rights, welcome_transition
 from .render import slices
+from .school import BAN, VERSION, Lesson, command, local_response
 from .solver import Answer, Unavailable
 from .telegram import Rejected, UnknownDelivery, mention_text, subscribed
 
@@ -25,6 +28,12 @@ USED = (
 )
 TEMPORARY = "Не удалось проверить подписки. Повторите обращение позже."
 LOG = logging.getLogger("cube.bot")
+
+
+class QuotaReached(Unavailable):
+    def __init__(self, missing):
+        super().__init__(LIMIT)
+        self.missing = missing
 
 
 class Bot:
@@ -48,6 +57,8 @@ class Bot:
         return datetime.now(ZoneInfo(self.config.get("DAILY_QUOTA_TIMEZONE", "Europe/Minsk"))).date().isoformat()
 
     async def missing(self, chat, user):
+        if banned(self.store, user):
+            raise Banned(BAN)
         grade = self.config.groups[chat]
         try:
             channels = {self.config.channels[g].id: self.config.channels[g] for g in (grade, 0)}
@@ -63,17 +74,40 @@ class Bot:
                                (f"channel_diagnostic_{channel.id}", diagnosis))
                 if status not in {"creator", "administrator"}:
                     raise Rejected("channel_permissions")
+                self.store.run("INSERT OR IGNORE INTO membership(channel,user) VALUES (?,?)", (channel.id, user))
+                before = self.store.rows("SELECT update_id FROM membership WHERE channel=? AND user=?", (channel.id, user))
+                rights_before = self.store.kv(f"channel_event_{channel.id}", {})
                 member = await self.telegram.call("getChatMember", {"chat_id": channel.id, "user_id": user})
+                after = self.store.rows("SELECT update_id FROM membership WHERE channel=? AND user=?", (channel.id, user))
+                if before != after or rights_before != self.store.kv(f"channel_event_{channel.id}", {}):
+                    raise Rejected("membership_changed")
+                if banned(self.store, user):
+                    raise Banned(BAN)
                 if not subscribed(member):
                     missing.append(channel)
+                else:
+                    self.store.run("UPDATE membership SET present=1 WHERE channel=? AND user=?",
+                                   (channel.id, user))
         return missing
 
     async def handle(self, update):
+        for kind in ("chat_member", "my_chat_member"):
+            if kind in update:
+                await self.member_update(update[kind], kind, update["update_id"])
+                return
         if "callback_query" in update:
             await self.callback(update["callback_query"])
             return
         message = update.get("message") or update.get("edited_message")
         if not message or not self.allowed(message["chat"]):
+            return
+        if message.get("new_chat_members"):
+            await self.welcome(message["chat"]["id"], message["new_chat_members"], message["date"], "message",
+                               message.get("message_thread_id") if message.get("is_topic_message") else None)
+            return
+        if message.get("left_chat_member"):
+            welcome_transition(self.store, message["chat"]["id"], message["left_chat_member"]["id"],
+                               message["date"], False, "message")
             return
         sender = message.get("from", {})
         if message.get("sender_chat") or sender.get("is_bot") or not sender.get("id"):
@@ -92,7 +126,66 @@ class Bot:
             self.albums[key][message["message_id"]] = (update["update_id"], message, text)
             return
         if text is not None:
-            await self.admit(update["update_id"], message, text)
+            subject, text = self.subject_command(message, text)
+            await self.admit(update["update_id"], message, text, subject=subject)
+
+    async def member_update(self, event, kind, update_id):
+        chat = event["chat"]
+        chat_id = chat["id"]
+        if chat_id in {self.config.channels[g].id for g in {0, *self.config.groups.values()}
+                       if g in self.config.channels}:
+            if kind == "my_chat_member":
+                mark_bot_rights(self.store, chat_id, event, update_id)
+            else:
+                channel_event(self.store, chat_id, event, update_id)
+            return
+        if kind != "chat_member" or not self.allowed(chat):
+            return
+        new = event["new_chat_member"]
+        try:
+            old_present = subscribed(event["old_chat_member"])
+            new_present = subscribed(new)
+        except Rejected:
+            return
+        if new_present and not old_present:
+            await self.welcome(chat_id, [new["user"]], event["date"], "member")
+        elif old_present and not new_present:
+            welcome_transition(self.store, chat_id, new["user"]["id"], event["date"], False, "member")
+
+    async def welcome(self, chat, users, stamp, source, thread=None):
+        grade = self.config.groups.get(chat)
+        if grade not in range(7, 12):
+            return
+        channels = {self.config.channels[g].id: self.config.channels[g] for g in (0, grade)
+                    if g in self.config.channels}
+        for user in users:
+            if user.get("is_bot") or not user.get("id") or user["id"] == self.bot_id:
+                continue
+            if not welcome_transition(self.store, chat, user["id"], stamp, True, source):
+                continue
+            name = html.escape(user.get("first_name", "участник")[:100])
+            mention = f'<a href="tg://user?id={int(user["id"])}">{name}</a>'
+            username = html.escape(self.username)
+            custom = self.store.kv("templates", {}).get("welcome")
+            text = (f"<b>✦ Cube LLM | {grade} класс</b>\n\nДобро пожаловать, {mention}!\n\n"
+                    + (html.escape(custom) if custom else
+                       "Мы — команда Cube LLM. Здесь вы можете получить помощь с учебными заданиями, "
+                       "формулами, графиками и объяснениями по школьным предметам.") +
+                    f"\n\nЧтобы обратиться к нам, напишите @{username} и отправьте вопрос или фотографию. "
+                    f"Например: @{username} математика.\n\nБез подписки на основной канал и канал {grade} класса "
+                    "доступен один ответ в сутки. Подписка на оба канала снимает это ограничение при отсутствии "
+                    "блокировки. За подтверждённые отписки начисляются страйки: три страйка — бессрочная "
+                    "блокировка доступа к боту.")
+            try:
+                await self.telegram.call("sendMessage", {
+                    "chat_id": chat, "text": text, "parse_mode": "HTML",
+                    **({"message_thread_id": thread} if thread else {}),
+                    "reply_markup": {"inline_keyboard": [
+                        [{"text": channel.label, "url": channel.url}] for channel in channels.values()
+                    ]},
+                })
+            except (Rejected, UnknownDelivery):
+                pass
 
     async def album(self, key):
         await asyncio.sleep(0.9)
@@ -104,8 +197,18 @@ class Bot:
             user = message["from"]["id"]
             items = [item for item in items if item[1]["from"]["id"] == user][:10]
             photos = [item[1]["photo"][-1]["file_id"] for item in items]
-            captions = [item[2] if item[2] is not None else item[1].get("caption", "") for item in items]
-            await self.admit(update, message, "\n".join(filter(None, captions)), photos)
+            subject, payload = self.subject_command(message, source[2])
+            captions = [payload if item is source else (
+                item[2] if item[2] is not None else item[1].get("caption", "")
+            ) for item in items]
+            await self.admit(update, message, "\n".join(filter(None, captions)), photos, subject)
+
+    def subject_command(self, message, text):
+        tail = mention_text(message, self.username, after=True)
+        subject, rest = command(tail or "")
+        if subject and tail and text.endswith(tail):
+            return subject, (text[:-len(tail)] + rest).strip()
+        return subject, text
 
     def reply(self, job):
         return {
@@ -114,12 +217,13 @@ class Bot:
             "reply_parameters": {"message_id": job["message"], "allow_sending_without_reply": True},
         }
 
-    async def admit(self, update, message, text, photos=None):
+    async def admit(self, update, message, text, photos=None, subject=None):
         chat, mid = message["chat"]["id"], message["message_id"]
         user = message["from"]["id"]
         media_group = message.get("media_group_id")
         job_id = f"{chat}:album:{user}:{media_group}" if media_group else f"{chat}:{mid}"
         thread = message.get("message_thread_id") if message.get("is_topic_message") else None
+        cited_text = ""
         if photos is None:
             cited = message.get("reply_to_message", {})
             same_chat = cited.get("chat", {}).get("id") == chat
@@ -137,10 +241,25 @@ class Bot:
             return
         job = {"id": job_id, "chat": chat, "message": mid, "thread": thread, "user": user}
         try:
+            if banned(self.store, user):
+                raise Banned(BAN)
             missing = await self.missing(chat, user)
             if missing and not self.store.reserve_quota(user, self.day(), job_id):
+                self.store.count_access_denial(self.day(), "quota")
                 await self.notice(job, LIMIT, missing, throttle=True)
                 self.store.finish(job_id, False)
+                return
+            service = None
+            if not photos and not cited_text:
+                service = local_response(text, self.username, self.store.kv("templates", {}))
+            if service or (subject and not text and not photos):
+                self.store.finish(job_id, False)
+                try:
+                    await self.telegram.call("sendMessage", self.reply(job) | {
+                        "text": service or "Отправьте условие задания текстом или фотографией.",
+                    })
+                except (Rejected, UnknownDelivery):
+                    pass
                 return
             settings = self.store.kv("settings", {})
             if settings.get("paused") or len(text) > 16000:
@@ -152,13 +271,22 @@ class Bot:
                 if count >= settings.get("queue_limit", 20):
                     raise Unavailable("Очередь заполнена. Повторите обращение позже.")
                 con.execute("UPDATE jobs SET state='queued',input=? WHERE id=?",
-                            (json.dumps({"text": text, "photos": photos}, ensure_ascii=False), job_id))
+                            (json.dumps({"text": text, "photos": photos, "subject": subject}, ensure_ascii=False), job_id))
             self.wake.set()
         except (Rejected, UnknownDelivery, Unavailable) as error:
             self.store.finish(job_id, False)
+            if isinstance(error, (Rejected, UnknownDelivery)) and not isinstance(error, Banned):
+                self.store.count_access_denial(self.day(), "telegram_unavailable")
+            if isinstance(error, Banned):
+                self.store.count_access_denial(self.day(), "ban")
+                key = f"ban_notice_{user}"
+                now = time.time()
+                if now - self.store.kv(key, 0) < 60:
+                    return
+                self.store.run("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, json.dumps(now)))
             try:
                 await self.telegram.call("sendMessage", self.reply(job) | {
-                    "text": str(error) if isinstance(error, Unavailable) else TEMPORARY,
+                    "text": BAN if isinstance(error, Banned) else str(error) if isinstance(error, Unavailable) else TEMPORARY,
                 })
             except (Rejected, UnknownDelivery):
                 pass
@@ -196,6 +324,13 @@ class Bot:
             await self.telegram.call("answerCallbackQuery", {"callback_query_id": query["id"]} |
                                      ({} if valid else {"text": "Кнопка больше недоступна."}))
             if not valid:
+                return
+            if banned(self.store, user):
+                self.store.count_access_denial(self.day(), "ban")
+                await self.telegram.call("editMessageText", {
+                    "chat_id": chat, "message_id": msg["message_id"], "text": BAN,
+                    "reply_markup": {"inline_keyboard": []},
+                })
                 return
             try:
                 missing = await self.missing(chat, user)
@@ -236,7 +371,7 @@ class Bot:
             while True:
                 try:
                     updates = await self.telegram.call("getUpdates", {
-                        "timeout": 35, "allowed_updates": ["message", "edited_message", "callback_query"],
+                        "timeout": 35, "allowed_updates": ["message", "edited_message", "callback_query", "chat_member", "my_chat_member"],
                         **({"offset": offset} if offset is not None else {}),
                     })
                     for update in updates:
@@ -282,6 +417,8 @@ class Bot:
             self.store.finish(job_id, False)
             return
         try:
+            if banned(self.store, job["user"]):
+                raise Banned(BAN)
             if job["state"] in {"queued", "resume"}:
                 if time.time() - job["created"] > 600:
                     await self.status(job, "Время ожидания истекло. Повторите обращение.")
@@ -301,26 +438,38 @@ class Bot:
                     self.store.run("UPDATE jobs SET state='solving' WHERE id=? AND state='resume'", (job_id,))
                 missing = await self.processing_membership(job)
                 if not self.authorize(job, missing):
-                    await self.status(job, LIMIT)
-                    self.store.finish(job_id, False)
-                    return
+                    raise QuotaReached(missing)
                 input_data = json.loads(job["input"])
                 images = [await self.telegram.download(file_id, 4_000_000) for file_id in input_data["photos"]]
                 if sum(map(len, images)) > 12_000_000:
                     raise Unavailable("Фотографии слишком большие. Пришлите меньше страниц.")
                 if not input_data["text"] and not images:
                     raise Unavailable("Пришлите условие задания текстом или на фотографии.")
-                answer, question = await self.solver.solve(job_id, input_data["text"], images)
+                lesson = Lesson(self.config.groups[chat], input_data.get("subject"),
+                                self.store.kv("templates", {}), self.username)
+
+                async def before_model():
+                    channels = await self.processing_membership(job)
+                    if not self.authorize(job, channels):
+                        raise QuotaReached(channels)
+
+                answer, question = await self.solver.solve(job_id, input_data["text"], images, lesson, before_model)
                 if question:
                     await self.status(job, question)
                     self.store.finish(job_id, False)
                     return
                 if answer is None:
                     raise Unavailable("Не удалось подготовить ответ.")
+                stored_result = json.dumps({
+                    "policy": VERSION, "grade": lesson.grade, "answer": answer.model_dump(),
+                }, ensure_ascii=False)
                 self.store.run("UPDATE jobs SET state='ready',output=?,input=NULL WHERE id=?",
-                               (answer.model_dump_json(), job_id))
+                               (stored_result, job_id))
             else:
-                answer = Answer.model_validate_json(job["output"])
+                stored_result = json.loads(job["output"])
+                if stored_result.get("policy") != VERSION or stored_result.get("grade") != self.config.groups[chat]:
+                    raise Unavailable("Учебные настройки изменились. Отправьте условие повторно.")
+                answer = Answer.model_validate(stored_result["answer"])
             files = None
             plain = answer.plain()
             if answer.format == "png":
@@ -333,13 +482,28 @@ class Bot:
             if not self.authorize(job, missing):
                 if job["progress"]:
                     raise UnknownDelivery("partial")
-                await self.status(job, LIMIT)
-                self.store.finish(job_id, False)
-                return
+                raise QuotaReached(missing)
             await self.deliver(job, plain, files)
             if missing:
                 try:
                     await self.notice(job, USED, missing)
+                except (Rejected, UnknownDelivery):
+                    pass
+        except QuotaReached as error:
+            self.store.finish(job_id, False)
+            action = secrets.token_urlsafe(24)
+            try:
+                status_id = await self.status(job, LIMIT, self.markup(error.missing, action))
+            except (Rejected, UnknownDelivery):
+                return
+            if status_id:
+                self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
+                               (action, chat, job["user"], status_id, time.time() + 600))
+        except Banned:
+            self.store.finish(job_id, False)
+            if not job["progress"]:
+                try:
+                    await self.status(job, BAN)
                 except (Rejected, UnknownDelivery):
                     pass
         except (Rejected, Unavailable, ValueError) as error:
@@ -355,29 +519,40 @@ class Bot:
     async def processing_membership(self, job):
         try:
             return await self.missing(job["chat"], job["user"])
+        except Banned:
+            raise
         except (Rejected, UnknownDelivery, KeyError):
             raise Unavailable(TEMPORARY) from None
 
     def authorize(self, job, missing):
+        if banned(self.store, job["user"]):
+            raise Banned(BAN)
         if job["chat"] not in self.config.groups:
             return False
         if missing:
-            return self.store.reserve_quota(job["user"], self.day(), job["id"])
+            allowed = self.store.reserve_quota(job["user"], self.day(), job["id"])
+            if not allowed:
+                self.store.count_access_denial(self.day(), "quota")
+            return allowed
         self.store.settle_quota(job["id"], False)
         return True
 
-    async def status(self, job, text):
+    async def status(self, job, text, markup=None):
         if job["chat"] not in self.config.groups:
-            return
+            return None
+        payload = {"text": text}
+        if markup is not None:
+            payload["reply_markup"] = markup
         if job["waiting"]:
             try:
                 await self.telegram.call("editMessageText", {
-                    "chat_id": job["chat"], "message_id": job["waiting"], "text": text,
+                    "chat_id": job["chat"], "message_id": job["waiting"], **payload,
                 })
-                return
+                return job["waiting"]
             except Rejected:
                 pass
-        await self.telegram.call("sendMessage", self.reply(job) | {"text": text})
+        sent = await self.telegram.call("sendMessage", self.reply(job) | payload)
+        return sent["message_id"]
 
     async def deliver(self, job, plain, pngs):
         edit = {"chat_id": job["chat"], "message_id": job["waiting"]}
@@ -391,6 +566,14 @@ class Bot:
             raise UnknownDelivery("delivery content changed")
         fallback = bool(checkpoint["cleanup"])
         for index in range(job["progress"], len(parts)):
+            if banned(self.store, job["user"]):
+                job["progress"] = index
+                raise Banned(BAN)
+            if index:
+                job["progress"] = index
+                missing = await self.processing_membership(job)
+                if not self.authorize(job, missing):
+                    raise UnknownDelivery("partial")
             part = parts[index]
             self.store.run("UPDATE jobs SET state='delivery' WHERE id=?", (job["id"],))
             if index == 0:
