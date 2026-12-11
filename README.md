@@ -7,6 +7,8 @@ Telegram-бот для школьных заданий 1–11 классов п�
 Нужны Python 3.12, Node.js для установки KaTeX и Chromium с работающей песочницей Linux. Пустая конфигурация позволяет проверить HTTP-сервис без обращений к Telegram и AI.
 
 ```sh
+git clone https://github.com/p10n3rexe-bit/mytestgpt.git
+cd mytestgpt
 python3.12 -m venv .venv
 . .venv/bin/activate
 pip install -r requirements-dev.txt
