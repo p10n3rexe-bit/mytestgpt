@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+data
+tests
+node_modules
+__pycache__
+**/__pycache__
+*.sqlite*
+*.db*
+*.log
+*.png
+*.zip
