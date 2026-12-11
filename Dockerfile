@@ -20,6 +20,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && pip install --no-cache-dir -r requirements.txt \
     && chmod -R a+rX /opt/app/cube \
+    && echo "/opt/app" > /usr/local/lib/python3.12/site-packages/cube.pth \
     && useradd --create-home --uid 10001 cube \
     && mkdir -p /app/data \
     && chown -R cube:cube /app/data
