@@ -24,7 +24,6 @@ RUN apt-get update \
     && useradd --create-home --uid 10001 cube \
     && mkdir -p /app/data \
     && chown -R cube:cube /app/data
-USER cube
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['PORT'] + '/health', timeout=3).close()"
-ENTRYPOINT ["python", "-m", "cube.app"]
+ENTRYPOINT ["sh", "-c", "mkdir -p \"${DATA_DIR:-/app/data}\" && chown -R cube:cube \"${DATA_DIR:-/app/data}\" && exec setpriv --reuid=10001 --regid=10001 --clear-groups python -m cube.app"]
