@@ -874,3 +874,55 @@ def test_unsubscribe_after_queue_replaces_waiting_with_subscription_buttons(tmp_
     edit, = [payload for method, payload in service.telegram.calls if method == "editMessageText"]
     assert edit["reply_markup"]["inline_keyboard"][0][0]["text"] == "Канал 7 класса"
     assert service.store.rows("SELECT state FROM quota") == [{"state": "used"}]
+
+
+def test_membership_event_invalidates_active_positive_check(tmp_path, monkeypatch):
+    service = bot(tmp_path)
+    call = service.telegram.call
+
+    async def concurrent_leave(method, data=None, files=None):
+        response = await call(method, data, files)
+        if method == "getChatMember" and data == {"chat_id": -900, "user_id": 50}:
+            await service.handle(membership_update(23, -900, "member", "left"))
+        return response
+
+    monkeypatch.setattr(service.telegram, "call", concurrent_leave)
+    asyncio.run(run_one(service, message(photo=True)))
+    assert not any(method == "download" for method, _ in service.telegram.calls)
+    assert service.solver.calls == 0
+    assert service.store.rows("SELECT count FROM strikes") == [{"count": 1}]
+
+
+def test_ban_after_model_call_discards_solution(tmp_path, monkeypatch):
+    service = bot(tmp_path)
+
+    async def model_with_late_exit(*_):
+        for number, old, new in [(2, "member", "left"), (3, "left", "member"), (4, "member", "left"),
+                                 (5, "left", "member"), (6, "member", "left")]:
+            await service.handle(membership_update(number, -900, old, new))
+        return answer(), None
+
+    monkeypatch.setattr(service.solver, "solve", model_with_late_exit)
+    asyncio.run(run_one(service, message()))
+    edited, = [payload["text"] for method, payload in service.telegram.calls if method == "editMessageText"]
+    assert "Страйки: 3/3" in edited
+    assert not service.store.rows("SELECT * FROM quota")
+
+
+def test_invalid_scope_response_retries_once_without_paid_fallback(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from cube.school import Lesson
+    from cube.solver import InvalidAnswer
+
+    async def scenario():
+        async with httpx.AsyncClient() as client:
+            solver = Solver(config(), Store(tmp_path), client)
+            solver.analysis = AsyncMock(side_effect=InvalidAnswer("Ошибка схемы"))
+            solver.paid = AsyncMock(side_effect=AssertionError("unexpected paid call"))
+            gate = AsyncMock()
+            with pytest.raises(InvalidAnswer):
+                await solver.solve("invalid", "Объясни равномерное движение", [], Lesson(7, "physics", {}, "bot"), gate)
+            assert solver.analysis.await_count == gate.await_count == 2
+
+    asyncio.run(scenario())

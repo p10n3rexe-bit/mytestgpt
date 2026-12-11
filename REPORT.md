@@ -2,8 +2,9 @@
 
 ## Проверено
 
-- 54 офлайн-теста через `python -m pytest -q`. Telegram и AI заменены тестовыми адаптерами. Для Telegram Login проверены подпись, PKCE, nonce и отказ без CSRF.
+- 57 офлайн-тестов через `python -m pytest -q`. Telegram и AI заменены тестовыми адаптерами. Для Telegram Login проверены подпись, PKCE, nonce и отказ без CSRF.
 - `ruff check cube tests`, `python -m compileall -q cube` и `git diff --cached --check` прошли.
+- Свежий Docker-образ с учебным обновлением запустился. Внутри контейнера проверены `/health`, загрузка всех 120 шаблонов и миграция SQLite v2→v3 с сохранением использованной квоты.
 - Процесс `python -m cube.app` запущен с временной SQLite. `GET /health` вернул `{"status":"ok"}`. Снимок SQLite создан модулем `cube.backup` и прочитан с `PRAGMA integrity_check`.
 - Синтетическая работа отрисована локальным Chromium в три PNG-страницы. [Русскоязычный PNG](tests/fixtures/chemistry-sample.png). Проверены белорусские буквы, дробь, химическая реакция, таблица и нумерация со звёздочкой. Штатный запуск с песочницей на хосте отклонён из-за прав `chrome-sandbox`. Изображения получены тестовым запуском Chromium на синтетических данных. Песочница остаётся обязательной в коде приложения.
 - Собран Docker-образ с сертификатом прокси, переданным как временный BuildKit secret. Запуск через entrypoint на `PORT=8090` вернул успешный `/health`. Запись SQLite сохранилась после пересоздания контейнера. Контейнер Chromium получил `Operation not permitted` при создании sandbox namespace. Поддержку песочницы необходимо проверить на Bothost.
