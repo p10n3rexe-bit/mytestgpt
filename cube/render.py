@@ -66,6 +66,8 @@ def pages(answer):
                                section_index, heading, table + "</table>"))
         if section.diagram:
             blocks.append((1450, section_index, heading, section.diagram.svg()))
+        if section.orthographic:
+            blocks.append((1450, section_index, heading, section.orthographic.svg()))
     result = []
     current = []
     weight = 0

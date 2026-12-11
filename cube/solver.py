@@ -16,6 +16,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from .diagram import Diagram
+from .projection import Orthographic
 from .search import details, query
 from .school import CLARIFY, LEGACY_SUBJECTS, REGISTRY, outside
 
@@ -48,6 +49,7 @@ class Section(BaseModel):
     text: str = Field(min_length=1, max_length=15000)
     table: list[list[str]] = Field(default_factory=list, max_length=50)
     diagram: Diagram | None = None
+    orthographic: Orthographic | None = None
 
 
 class Answer(BaseModel):
@@ -67,6 +69,7 @@ class Answer(BaseModel):
                 " ".join(filter(None, [part.number, part.heading])), part.text,
                 *[" | ".join(row) for row in part.table],
                 part.diagram.coordinates() if part.diagram else "",
+                part.orthographic.coordinates() if part.orthographic else "",
             ])) for part in self.sections],
         ]))
 
@@ -222,7 +225,10 @@ class Solver:
                            "геометрическая схема, укажи проверенные координаты в diagram; каждый разрыв графика "
                            "должен разделять paths. Добавь вычисления, масштаб и единицы в текст. "
                            "Для географии geographic строит контур только по явно заданной долготе x и широте y. "
-                           "Для черчения technical подписывает вычисленные длины в заданной единице unit. "
+                           "Для региона Беларуси укажи basemap=belarus, если нужна обзорная подложка. "
+                           "Для черчения technical подписывает длины отрезков в заданной единице unit. "
+                           "Для трёх ортогональных видов используй orthographic с заданными вершинами XYZ "
+                           "и рёбрами (индексы с нуля). Это каркас без определения видимости граней. "
                            "Используй эти режимы только при наличии исходных численных координат. "
                            "Не угадывай координаты или границы по нечитаемому изображению."},
                           {"role": "user", "content": data},

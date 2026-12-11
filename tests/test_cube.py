@@ -1005,3 +1005,44 @@ def test_local_arithmetic_keeps_exact_fractions(text, expected):
     from cube.solver import simple_calculation
 
     assert expected in simple_calculation(text, []).plain()
+
+
+def test_belarus_basemap_draws_only_for_regional_coordinates():
+    from pydantic import ValidationError
+
+    from cube.diagram import Diagram, belarus_outline
+
+    spec = {"title": "Маршрут", "mode": "geographic", "basemap": "belarus", "paths": [{"points": [
+        {"x": 27.56, "y": 53.9, "label": "Минск"}, {"x": 29.22, "y": 54.51, "label": "Точка"},
+    ]}]}
+    outline = belarus_outline()
+    assert len(outline[0]) > 50 and outline[0][0] == outline[0][-1]
+    result = Diagram.model_validate(spec).svg()
+    assert 'fill-rule="evenodd"' in result and "Natural Earth" in result
+    assert result.index('fill-rule="evenodd"') < result.index("<polyline")
+    with pytest.raises(ValidationError):
+        Diagram.model_validate(spec | {"mode": "cartesian"})
+    with pytest.raises(ValidationError):
+        Diagram.model_validate(spec | {"paths": [{"points": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]}]})
+
+
+def test_orthographic_views_share_scale_and_reject_invalid_wireframes():
+    from pydantic import ValidationError
+
+    from cube.projection import Orthographic
+
+    spec = {"title": "<Каркас>", "unit": "mm", "vertices": [
+        {"x": 0, "y": 0, "z": 0}, {"x": 30, "y": 0, "z": 0},
+        {"x": 30, "y": 20, "z": 0}, {"x": 30, "y": 20, "z": 10},
+    ], "edges": [{"start": 0, "end": 1}, {"start": 1, "end": 2}, {"start": 2, "end": 3}]}
+    projection = Orthographic.model_validate(spec)
+    result = projection.svg()
+    assert all(label in result for label in ("Вид спереди", "Вид сверху", "Вид справа", "30 × 20 × 10 мм"))
+    assert "&lt;Каркас&gt;" in result and "<Каркас>" not in result
+    assert '<line x1="620.00" y1="203.33" x2="820.00" y2="203.33"' in result
+    assert '<line x1="620.00" y1="526.67" x2="820.00" y2="526.67"' in result
+    assert "0–1" in projection.coordinates()
+    with pytest.raises(ValidationError):
+        Orthographic.model_validate(spec | {"edges": [{"start": 0, "end": 99}]})
+    with pytest.raises(ValidationError):
+        Orthographic.model_validate(spec | {"edges": [*spec["edges"], {"start": 1, "end": 0}]})

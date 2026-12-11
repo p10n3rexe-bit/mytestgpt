@@ -1,12 +1,22 @@
 """Render declared coordinates without evaluating model-supplied expressions."""
 
+import json
+from functools import lru_cache
 from html import escape
 from math import cos, hypot, radians
+from pathlib import Path as FilePath
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Coordinate = Annotated[float, Field(ge=-1_000_000, le=1_000_000, allow_inf_nan=False)]
+
+
+@lru_cache(maxsize=1)
+def belarus_outline():
+    data = json.loads(FilePath(__file__).with_name("map_data").joinpath("belarus.json").read_text())
+    polygons = [data["coordinates"]] if data["type"] == "Polygon" else data["coordinates"]
+    return tuple(tuple(tuple(point) for point in ring) for polygon in polygons for ring in polygon)
 
 
 class Point(BaseModel):
@@ -29,10 +39,15 @@ class Diagram(BaseModel):
     paths: list[Path] = Field(min_length=1, max_length=12)
     mode: Literal["cartesian", "geographic", "technical"] = "cartesian"
     unit: Literal["mm", "cm", "m"] | None = None
+    basemap: Literal["belarus"] | None = None
 
     @model_validator(mode="after")
     def check_coordinates(self):
         points = [point for path in self.paths for point in path.points]
+        if self.basemap and (self.mode != "geographic" or any(
+            not (21 <= p.x <= 34 and 50 <= p.y <= 58) for p in points
+        )):
+            raise ValueError("Подложка Беларуси доступна для географических точек региона")
         if self.mode == "geographic":
             if self.unit or any(abs(p.x) > 180 or abs(p.y) > 85 for p in points):
                 raise ValueError("Широта должна быть от −85° до 85°, долгота от −180° до 180°")
@@ -69,10 +84,13 @@ class Diagram(BaseModel):
 
     def svg(self):
         points = [point for path in self.paths for point in path.points]
-        ys = [point.y for point in points]
+        outline = belarus_outline() if self.basemap else ()
+        region = [(point.x, point.y) for point in points]
+        region.extend(pair for ring in outline for pair in ring)
+        ys = [y for _, y in region]
         is_map = self.mode == "geographic"
         longitude_scale = cos(radians((min(ys) + max(ys)) / 2)) if is_map else 1.0
-        xs = [point.x * longitude_scale for point in points]
+        xs = [x * longitude_scale for x, _ in region]
         show_axes = self.axes and not is_map
         if show_axes:
             xs.append(0)
@@ -89,6 +107,13 @@ class Diagram(BaseModel):
 
         svg = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
                f'role="img" aria-label="{escape(self.title)}">']
+        if outline:
+            rings = []
+            for ring in outline:
+                positions = [project(x, y) for x, y in ring]
+                rings.append("M " + " L ".join(f"{x:.2f} {y:.2f}" for x, y in positions) + " Z")
+            svg.append(f'<path d="{" ".join(rings)}" fill="#dbece3" fill-rule="evenodd" '
+                       'stroke="#588274" stroke-width="1.5"/>')
         if show_axes:
             x, y = project(0, 0)
             svg.append(f'<path d="M 28 {y:.2f} H {width - 28} M {x:.2f} 20 V {height - 20}" '
@@ -125,6 +150,8 @@ class Diagram(BaseModel):
         if is_map:
             caption += " · Равнопромежуточная схема по заданным координатам"
             svg.append('<text x="905" y="35" text-anchor="middle">↑ С</text>')
+            if outline:
+                caption += " · Границы: Natural Earth 1:50 млн"
         if self.mode == "technical":
             caption += " · Размеры по заданным координатам"
         return f'<figure>{"".join(svg)}</svg><figcaption>{caption}</figcaption></figure>'
