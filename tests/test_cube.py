@@ -576,13 +576,17 @@ def test_admin_import_spending_and_transcript_review(tmp_path):
         assert store.rows("SELECT micros,state FROM spending") == [{"micros": 3, "state": "confirmed"}]
 
         cache_id = "1" * 64
-        store.capture_answer(cache_id, answer().model_dump_json(), "digest")
-        decision = {"action": "approve", "reason": "Проверено", "reuse_transcript": True}
+        store.capture_answer(cache_id, answer().model_dump_json(), "digest", ("partition", "chemistry"))
+        decision = {"action": "approve", "reason": "Проверено", "reuse_transcript": True,
+                    "condition_summary": "Назовите вещество"}
         assert client.post(f"/admin/api/cache/{cache_id}", headers=headers, json=decision).status_code == 200
         assert store.transcript_answer("digest")
+        assert client.get("/admin/api/cache").json()[0]["condition_summary"] == "Назовите вещество"
+        assert store.condition_candidates('"вещество"', "partition", "chemistry")
         assert client.post(f"/admin/api/cache/{cache_id}", headers=headers,
                            json={"action": "delete", "reason": "Устарело"}).status_code == 200
         assert not store.rows("SELECT * FROM cache_transcript")
+        assert not store.rows("SELECT * FROM cache_conditions")
 
 
 def test_delivery_continues_after_confirmed_part_without_duplicate(tmp_path, monkeypatch):
@@ -926,3 +930,78 @@ def test_invalid_scope_response_retries_once_without_paid_fallback(tmp_path):
             assert solver.analysis.await_count == gate.await_count == 2
 
     asyncio.run(scenario())
+
+
+def test_full_text_candidates_are_filtered_and_require_semantic_confirmation(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from cube.school import Lesson
+    from cube.search import query
+    from cube.solver import Equivalence
+
+    store = Store(tmp_path)
+    lesson = Lesson(8, "physics", {}, "CubeBot")
+    partition = lesson.partition()
+    store.capture_answer("candidate", answer().model_dump_json(), None, (partition, "physics"))
+    store.run("UPDATE cache SET state='approved' WHERE id='candidate'")
+    store.run("INSERT INTO cache_conditions(rowid,cache_id,condition) SELECT docid,cache_id,? FROM cache_context",
+              ("Найдите скорость: поезд проехал 20 км за 2 часа.",))
+    task = Task(subject="physics", grade=8, difficulty=4,
+                extracted_condition="Вычислите скорость поезда: 20 км за 2 часа.", visual_required=False)
+
+    async def scenario():
+        async with httpx.AsyncClient() as client:
+            solver = Solver(config(), store, client)
+            solver.sense_request = AsyncMock(return_value=Equivalence(matches=[0]))
+            gate = AsyncMock()
+            assert await solver.similar_solution(task.extracted_condition, task, partition, gate) == answer()
+            solver.sense_request.assert_awaited_once()
+            assert await solver.similar_solution(task.extracted_condition.replace("20", "30"),
+                                                 task, partition, gate) is None
+            assert await solver.similar_solution(task.extracted_condition, task, "other-grade", gate) is None
+            assert gate.await_count == 1
+            solver.sense_request.return_value = Equivalence(matches=[0, 0])
+            assert await solver.similar_solution(task.extracted_condition, task, partition, gate) is None
+
+    asyncio.run(scenario())
+    assert store.condition_candidates(query('OR (NEAR *) "скорость"'), partition, "physics")
+    store.run("UPDATE cache SET state='rejected' WHERE id='candidate'")
+    assert not store.condition_candidates(query("скорость"), partition, "physics")
+
+
+def test_geographic_and_technical_diagrams_validate_and_derive_values():
+    from pydantic import ValidationError
+
+    from cube.diagram import Diagram
+
+    route = {"title": "Маршрут", "mode": "geographic", "paths": [{"points": [
+        {"x": 27.56, "y": 53.9, "label": "Минск"}, {"x": 29.22, "y": 54.51, "label": "Точка"},
+    ]}]}
+    map_diagram = Diagram.model_validate(route)
+    assert "53.9° шир." in map_diagram.coordinates()
+    assert "Равнопромежуточная схема" in map_diagram.svg()
+    drawing = Diagram.model_validate({"title": "Отрезок", "mode": "technical", "unit": "mm",
+                                      "paths": [{"points": [{"x": 0, "y": 0}, {"x": 3, "y": 4}]}]})
+    assert "5 мм" in drawing.coordinates() and "5 мм" in drawing.svg()
+    with pytest.raises(ValidationError):
+        Diagram.model_validate(route | {"paths": [{"points": [{"x": 170, "y": 90}, {"x": 0, "y": 0}]}]})
+
+
+def test_benchmark_exposes_missing_and_unpriced_runs():
+    from cube.benchmark import Case, Run, evaluate
+
+    cases = [Case(id=key, subject="physics", difficulty=2, accepted=["3 Н"]) for key in ("a", "b")]
+    report = evaluate(cases, [Run(case_id="a", model="fixture", final_answer="3  Н", attempts=2, latency_ms=300)])
+    assert report["fixture"]["physics/2"] == {
+        "total": 2, "observed": 1, "correct": 1, "retries": 1, "cost_micros_known": 0,
+        "unpriced": 1, "median_latency_ms": 300,
+    }
+
+
+@pytest.mark.parametrize("text,expected", [("Сколько будет 9 ÷ 4?", "9/4"),
+                                          ("Вычислите 0,2 + 0.1", "3/10"),
+                                          ("2 / 0", "на ноль")])
+def test_local_arithmetic_keeps_exact_fractions(text, expected):
+    from cube.solver import simple_calculation
+
+    assert expected in simple_calculation(text, []).plain()

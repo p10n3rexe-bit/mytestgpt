@@ -1,9 +1,10 @@
 """Render declared coordinates without evaluating model-supplied expressions."""
 
 from html import escape
-from typing import Annotated
+from math import cos, hypot, radians
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Coordinate = Annotated[float, Field(ge=-1_000_000, le=1_000_000, allow_inf_nan=False)]
 
@@ -26,20 +27,54 @@ class Diagram(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     axes: bool = True
     paths: list[Path] = Field(min_length=1, max_length=12)
+    mode: Literal["cartesian", "geographic", "technical"] = "cartesian"
+    unit: Literal["mm", "cm", "m"] | None = None
+
+    @model_validator(mode="after")
+    def check_coordinates(self):
+        points = [point for path in self.paths for point in path.points]
+        if self.mode == "geographic":
+            if self.unit or any(abs(p.x) > 180 or abs(p.y) > 85 for p in points):
+                raise ValueError("Широта должна быть от −85° до 85°, долгота от −180° до 180°")
+            if max(p.x for p in points) - min(p.x for p in points) > 180:
+                raise ValueError("Схема пересекает антимеридиан либо охватывает более полушария")
+        elif (self.mode == "technical") != bool(self.unit):
+            raise ValueError("Укажите единицу измерения для технической схемы")
+        if self.mode == "technical" and sum(len(path.points) for path in self.paths) > 24:
+            raise ValueError("Для размерной схемы допускается до 24 вершин")
+        return self
+
+    def segment_text(self, a, b):
+        unit = {"mm": "мм", "cm": "см", "m": "м"}[self.unit]
+        return f"{hypot(b.x - a.x, b.y - a.y):.5g} {unit}"
+
+    @staticmethod
+    def segments(path):
+        return zip(path.points, path.points[1:] + (path.points[:1] if path.closed else []))
+
 
     def coordinates(self):
         def point_text(point):
             label = f"{point.label} " if point.label else ""
+            if self.mode == "geographic":
+                return f"{label}({point.y:g}° шир., {point.x:g}° долг.)"
             return f"{label}({point.x:g}, {point.y:g})"
 
         paths = [" → ".join(map(point_text, path.points)) + (" → начало" if path.closed else "")
                  for path in self.paths]
+        if self.mode == "technical":
+            paths += ["Длины: " + "; ".join(self.segment_text(a, b) for a, b in self.segments(path))
+                      for path in self.paths]
         return self.title + "\n" + "\n".join(paths)
 
     def svg(self):
         points = [point for path in self.paths for point in path.points]
-        xs, ys = [point.x for point in points], [point.y for point in points]
-        if self.axes:
+        ys = [point.y for point in points]
+        is_map = self.mode == "geographic"
+        longitude_scale = cos(radians((min(ys) + max(ys)) / 2)) if is_map else 1.0
+        xs = [point.x * longitude_scale for point in points]
+        show_axes = self.axes and not is_map
+        if show_axes:
             xs.append(0)
             ys.append(0)
         left, right, bottom, top = min(xs), max(xs), min(ys), max(ys)
@@ -49,11 +84,12 @@ class Diagram(BaseModel):
                     (height - 2 * margin) / max(dy, 1e-12))
 
         def project(x, y):
-            return width / 2 + (x - (left + right) / 2) * scale, height / 2 - (y - (bottom + top) / 2) * scale
+            return (width / 2 + (x * longitude_scale - (left + right) / 2) * scale,
+                    height / 2 - (y - (bottom + top) / 2) * scale)
 
         svg = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
                f'role="img" aria-label="{escape(self.title)}">']
-        if self.axes:
+        if show_axes:
             x, y = project(0, 0)
             svg.append(f'<path d="M 28 {y:.2f} H {width - 28} M {x:.2f} 20 V {height - 20}" '
                        'stroke="#81999c" fill="none"/>')
@@ -72,6 +108,12 @@ class Diagram(BaseModel):
             vertices = " ".join(f"{x:.2f},{y:.2f}" for x, y in coordinates)
             tag = "polygon" if path.closed else "polyline"
             svg.append(f'<{tag} points="{vertices}" stroke="{color}" stroke-width="2.5" fill="none"/>')
+            if self.mode == "technical":
+                for a, b in self.segments(path):
+                    x, y = project((a.x + b.x) / 2, (a.y + b.y) / 2)
+                    svg.append(f'<text x="{x:.2f}" y="{y - 8:.2f}" text-anchor="middle" '
+                               'paint-order="stroke" stroke="#f4fafb" stroke-width="4">'
+                               f'{self.segment_text(a, b)}</text>')
             for (x, y), point in zip(coordinates, path.points):
                 if point.label:
                     anchor = "end" if x > width * 0.75 else "start"
@@ -79,4 +121,10 @@ class Diagram(BaseModel):
                     svg.append(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="3" fill="{color}"/>'
                                f'<text x="{label_x:.2f}" y="{y - 7:.2f}" text-anchor="{anchor}">'
                                f'{escape(point.label)}</text>')
-        return f'<figure>{"".join(svg)}</svg><figcaption>{escape(self.title)}</figcaption></figure>'
+        caption = escape(self.title)
+        if is_map:
+            caption += " · Равнопромежуточная схема по заданным координатам"
+            svg.append('<text x="905" y="35" text-anchor="middle">↑ С</text>')
+        if self.mode == "technical":
+            caption += " · Размеры по заданным координатам"
+        return f'<figure>{"".join(svg)}</svg><figcaption>{caption}</figcaption></figure>'

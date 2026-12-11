@@ -75,6 +75,7 @@ class Decision(BaseModel):
     reason: str = Field(min_length=1, max_length=200)
     solution: Answer | None = None
     reuse_transcript: bool = False
+    condition_summary: str | None = Field(default=None, max_length=4000)
 
 
 class SpendingReview(BaseModel):
@@ -390,9 +391,13 @@ def build_admin(config, store, client, vault):
     async def cache(request: Request, q: str = ""):
         auth(request)
         rows = store.rows(
-            "SELECT cache.*, cache_transcript.enabled AS transcript_enabled FROM cache "
-            "LEFT JOIN cache_transcript ON cache_id=cache.id "
-            "WHERE instr(cache.id,?) OR instr(solution,?) ORDER BY cache.rowid DESC LIMIT 40", (q, q)
+            "SELECT cache.*, cache_transcript.enabled AS transcript_enabled, "
+            "cache_context.cache_id IS NOT NULL AS can_index, cache_conditions.condition AS condition_summary "
+            "FROM cache LEFT JOIN cache_transcript ON cache_transcript.cache_id=cache.id "
+            "LEFT JOIN cache_context ON cache_context.cache_id=cache.id "
+            "LEFT JOIN cache_conditions ON cache_conditions.rowid=cache_context.docid "
+            "WHERE instr(cache.id,?) OR instr(solution,?) OR instr(cache_conditions.condition,?) "
+            "ORDER BY cache.rowid DESC LIMIT 40", (q, q, q)
         )
         return rows
 
@@ -403,6 +408,9 @@ def build_admin(config, store, client, vault):
             raise HTTPException(404)
         states = {"approve": "approved", "reject": "rejected", "review": "review"}
         with store.transaction() as con:
+            indexed = con.execute("SELECT docid FROM cache_context WHERE cache_id=?", (item,)).fetchone()
+            if indexed:
+                con.execute("DELETE FROM cache_conditions WHERE rowid=?", (indexed["docid"],))
             if value.action == "delete":
                 changed = con.execute("DELETE FROM cache WHERE id=?", (item,)).rowcount
             else:
@@ -412,6 +420,14 @@ def build_admin(config, store, client, vault):
                 ).rowcount
             if not changed:
                 raise HTTPException(404)
+            summary = (value.condition_summary or "").strip()
+            if value.action == "approve" and summary:
+                if not indexed:
+                    raise HTTPException(409, "Для решения нет контекста поиска")
+                con.execute("INSERT INTO cache_conditions(rowid,cache_id,condition) VALUES (?,?,?)",
+                            (indexed["docid"], item, summary))
+            if value.action == "delete":
+                con.execute("DELETE FROM cache_context WHERE cache_id=?", (item,))
             reuse = value.action == "approve" and value.reuse_transcript
             if value.action == "delete":
                 con.execute("DELETE FROM cache_transcript WHERE cache_id=?", (item,))
@@ -618,14 +634,20 @@ async function search() {
     reuse.checked = item.transcript_enabled === 1;
     const label = document.createElement('label');
     label.append(reuse, ' Разрешить повторное использование по полной расшифровке фото');
+    const summary = document.createElement('textarea');
+    summary.placeholder = 'Полное обезличенное условие для поиска. Пустое поле отключает поиск.';
+    summary.setAttribute('aria-label', summary.placeholder);
+    summary.maxLength = 4000;
+    summary.value = item.condition_summary || '';
     box.append(heading, solution, reason);
+    if (item.can_index) box.append(summary);
     if (item.transcript_enabled !== null) box.append(label);
     for (const [action,label] of [['approve','Подтвердить'],['review','На проверку'],['reject','Отклонить'],['delete','Удалить']]) {
       const button = document.createElement('button');
       button.textContent = label;
       button.onclick = perform(async () => {
         if (action === 'delete' && !confirm('Удалить решение?')) return;
-        await api('cache/' + item.id,'POST',{action,reason:reason.value,solution:action === 'delete' ? null : JSON.parse(solution.value),reuse_transcript:action === 'approve' && reuse.checked});
+        await api('cache/' + item.id,'POST',{action,reason:reason.value,solution:action === 'delete' ? null : JSON.parse(solution.value),reuse_transcript:action === 'approve' && reuse.checked,condition_summary:action === 'approve' ? summary.value : null});
         await search();
       });
       box.append(button, ' ');

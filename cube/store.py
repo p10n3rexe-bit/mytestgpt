@@ -71,7 +71,13 @@ class Store:
             CREATE TABLE IF NOT EXISTS access_metrics (
                 day TEXT, reason TEXT, count INTEGER, PRIMARY KEY(day,reason)
             );
-            PRAGMA user_version=3;
+            CREATE TABLE IF NOT EXISTS cache_context (
+                docid INTEGER PRIMARY KEY, cache_id TEXT UNIQUE NOT NULL, partition TEXT NOT NULL, subject TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS cache_conditions USING fts5(
+                cache_id UNINDEXED, condition, tokenize='unicode61'
+            );
+            PRAGMA user_version=4;
             COMMIT;
             """)
 
@@ -137,11 +143,25 @@ class Store:
         """, (digest,))
         return matches[0]["solution"] if len(matches) == 1 else None
 
-    def capture_answer(self, cache_id, solution, transcript):
+    def condition_candidates(self, query, partition, subject):
+        if not query:
+            return []
+        return self.rows("""
+            SELECT cache.id,cache.version,cache_conditions.condition
+            FROM cache_conditions
+            JOIN cache ON cache.id=cache_conditions.cache_id
+            JOIN cache_context ON cache_context.docid=cache_conditions.rowid AND cache_context.cache_id=cache.id
+            WHERE cache_conditions MATCH ? AND state='approved' AND partition=? AND subject=?
+            ORDER BY bm25(cache_conditions),cache.id LIMIT 5
+        """, (query, partition, subject))
+
+    def capture_answer(self, cache_id, solution, transcript, context=None):
         with self.transaction() as con:
             inserted = con.execute(
                 "INSERT OR IGNORE INTO cache VALUES (?,?,'review',1)", (cache_id, solution),
             ).rowcount
+            if inserted and context:
+                con.execute("INSERT INTO cache_context(cache_id,partition,subject) VALUES (?,?,?)", (cache_id, *context))
             if inserted and transcript:
                 con.execute("INSERT INTO cache_transcript (cache_id,digest) VALUES (?,?)",
                             (cache_id, transcript))
