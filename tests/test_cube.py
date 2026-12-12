@@ -1297,3 +1297,13 @@ def test_relay_claude_fences_and_truncation(tmp_path):
                 await solver.request(*args, "truncated", "system", "question", Answer)
 
     asyncio.run(scenario())
+
+
+def test_readable_telegram_dollar_math_and_chemistry():
+    from cube.telegram_format import readable
+
+    assert readable(r"Ответ: $6{,}5\ г$ $CuCl2 \* 2H2O$; $20\\,°C$.") == (
+        "Ответ: 6,5 г CuCl₂ · 2H₂O; 20 °C."
+    )
+    assert readable(r"$$w=\frac{40}{0{,}868}\approx46{,}083.$$").startswith("w=(40)/(0,868)")
+    assert readable("Цена $5 и $10") == "Цена $5 и $10"
