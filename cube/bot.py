@@ -14,6 +14,7 @@ from .membership import Banned, banned, channel_event, mark_bot_rights, record_o
 from .render import slices
 from .school import BAN, VERSION, Lesson, OffTopic, command, local_response
 from .solver import Answer, ProviderError, RelayUnavailable, Unavailable
+from .store import BASE_DAILY_REQUESTS
 from .telegram_format import html_reply, readable
 from .telegram import Rejected, UnknownDelivery, mention_text, subscribed
 
@@ -21,17 +22,10 @@ WAITING = (
     "<b>✦ Cube LLM</b>\n\nВаш запрос принят. Подготавливаю решение и проверяю детали задания.\n"
     "<i>Готовый ответ появится здесь.</i>"
 )
-LIMIT = (
-    "Ваш лимит — 1 ответ в сутки. На сегодня он исчерпан. Подпишитесь на необходимые каналы "
-    "и нажмите „Проверить подписку“, чтобы снять ограничение, или воспользуйтесь ботом завтра."
-)
+SUBSCRIBE = "Чтобы получить ответ, подпишитесь на каналы ниже и нажмите «Проверить подписку»."
 DAILY_LIMIT = "Суточный лимит запросов исчерпан. Посмотрите остаток в /referrals в личном чате с ботом."
 PRIVATE_LOCKED = "Для запросов в ЛС нужно 40 подтверждённых приглашений. Прогресс и ссылка доступны в /referrals."
 DOCKER_FILE = re.compile(r"(?i)\b(?:dockerfile(?:s|[-.][\w.-]+)?|(?:docker-)?compose(?:[.-][\w-]+)*\.ya?ml)\b")
-USED = (
-    "Первый ответ готов. Чтобы продолжить сегодня, подпишитесь на каналы ниже "
-    "и нажмите «Проверить подписку»."
-)
 TEMPORARY = "Не удалось проверить подписки. Повторите обращение позже."
 LOG = logging.getLogger("cube.bot")
 
@@ -65,8 +59,8 @@ def solution_format(answer, request, has_images):
 
 
 class QuotaReached(Unavailable):
-    def __init__(self, missing, private=False):
-        super().__init__("Для запросов в ЛС подпишитесь на основной канал." if missing and private else LIMIT if missing else DAILY_LIMIT)
+    def __init__(self, missing):
+        super().__init__(SUBSCRIBE if missing else DAILY_LIMIT)
         self.missing = missing
 
 
@@ -177,7 +171,7 @@ class Bot:
         link = self.store.referral_start(user, code, secrets.token_urlsafe(12))
         confirmed, pending = self.store.referral_counts(user)
         if command:
-            cap = 15 + 2 * confirmed
+            cap = BASE_DAILY_REQUESTS + 2 * confirmed
             used, private = self.store.rows(
                 "SELECT COALESCE(SUM(cost),0) AS cost,COALESCE(SUM(private),0) AS direct "
                 "FROM daily_requests WHERE user=? AND day=?", (user, self.day()),
@@ -296,20 +290,21 @@ class Bot:
                 f"• <b>С фото:</b> прикрепи снимок задания с подписью @{username} химия.\n"
                 f"• <b>В ответ на сообщение:</b> ответь на задание и упомяни @{username}.\n\n"
                 "<b>Доступ</b>\n"
-                "С подписками — 15 запросов в сутки, без подписки — один. "
+                f"Подпишись на основной канал и канал класса. После проверки доступны {BASE_DAILY_REQUESTS} запросов в сутки. "
                 f"За каждого подтверждённого друга — ещё два запроса в сутки. Ссылка в /referrals в ЛС @{username}.\n"
                 "Если нужен ответ картинкой, добавь «пришли решение в фото».\n"
                 "Пять обращений вне школьной темы приводят к бессрочной блокировке. "
                 "Для подтверждённых отписок действует отдельное правило трёх страйков."
             )
             try:
-                await self.telegram.call("sendMessage", {
+                action = secrets.token_urlsafe(24)
+                sent = await self.telegram.call("sendMessage", {
                     "chat_id": chat, "text": text, "parse_mode": "HTML",
                     **({"message_thread_id": thread} if thread else {}),
-                    "reply_markup": {"inline_keyboard": [
-                        [{"text": channel.label, "url": channel.url}] for channel in channels.values()
-                    ]},
+                    "reply_markup": self.markup(channels.values(), action),
                 })
+                self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
+                               (action, chat, user["id"], sent["message_id"], time.time() + 600))
             except (Rejected, UnknownDelivery):
                 pass
 
@@ -373,11 +368,10 @@ class Bot:
             missing = await self.missing(chat, user)
             if not self.authorize(job, missing):
                 self.store.count_access_denial(self.day(), "quota")
-                if missing and chat != user:
-                    await self.notice(job, LIMIT, missing, throttle=True)
+                if missing:
+                    await self.notice(job, SUBSCRIBE, missing, throttle=True)
                 else:
-                    await self.status(job | {"waiting": None}, str(QuotaReached(missing, chat == user)),
-                                      self.channel_links(missing) if missing else None)
+                    await self.status(job | {"waiting": None}, DAILY_LIMIT)
                 self.store.finish(job_id, False)
                 return
             service = None
@@ -437,10 +431,6 @@ class Bot:
                        (action, job["chat"], job["user"], sent["message_id"], time.time() + 600))
 
     @staticmethod
-    def channel_links(channels):
-        return {"inline_keyboard": [[{"text": channel.label, "url": channel.url}] for channel in channels]}
-
-    @staticmethod
     def markup(missing, action):
         return {"inline_keyboard": [
             *[[{"text": c.label, "url": c.url}] for c in missing],
@@ -449,9 +439,11 @@ class Bot:
 
     async def callback(self, query):
         msg = query.get("message", {})
-        if not self.allowed(msg.get("chat", {})):
+        sender = query.get("from", {}).get("id")
+        peer = msg.get("chat", {})
+        if not self.allowed(peer) and not (peer.get("type") == "private" and peer.get("id") == sender):
             return
-        chat, user = msg["chat"]["id"], query.get("from", {}).get("id")
+        chat, user = peer["id"], sender
         action = query.get("data", "")
         args = (action, chat, user, msg.get("message_id"), time.time())
         valid = self.store.run(
@@ -591,7 +583,7 @@ class Bot:
                     self.store.run("UPDATE jobs SET state='solving' WHERE id=? AND state='resume'", (job_id,))
                 missing = await self.processing_membership(job)
                 if not self.authorize(job, missing):
-                    raise QuotaReached(missing, private)
+                    raise QuotaReached(missing)
                 input_data = json.loads(job["input"])
                 images = [await self.telegram.download(file_id, 4_000_000) for file_id in input_data["photos"]]
                 if sum(map(len, images)) > 12_000_000:
@@ -604,7 +596,7 @@ class Bot:
                 async def before_model():
                     channels = await self.processing_membership(job)
                     if not self.authorize(job, channels):
-                        raise QuotaReached(channels, private)
+                        raise QuotaReached(channels)
 
                 if private:
                     answer, question = await self.solver.solve_private(job_id, input_data["text"], images)
@@ -652,7 +644,7 @@ class Bot:
             if not self.authorize(job, missing):
                 if job["progress"]:
                     raise UnknownDelivery("partial")
-                raise QuotaReached(missing, private)
+                raise QuotaReached(missing)
             try:
                 await self.deliver(job, plain, files)
             except Rejected:
@@ -660,22 +652,17 @@ class Bot:
                     raise
                 self.store.run("DELETE FROM delivery_checkpoint WHERE job=?", (job_id,))
                 await self.deliver(job, plain, None)
-            if missing:
-                try:
-                    await self.notice(job, USED, missing)
-                except (Rejected, UnknownDelivery):
-                    pass
         except QuotaReached as error:
             self.store.finish(job_id, False)
             action = secrets.token_urlsafe(24)
             markup = None
             if error.missing:
-                markup = self.channel_links(error.missing) if private else self.markup(error.missing, action)
+                markup = self.markup(error.missing, action)
             try:
                 status_id = await self.status(job, str(error), markup)
             except (Rejected, UnknownDelivery):
                 return
-            if status_id and markup and not private:
+            if status_id and markup:
                 self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
                                (action, chat, job["user"], status_id, time.time() + 600))
         except Banned:

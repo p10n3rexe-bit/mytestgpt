@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+BASE_DAILY_REQUESTS = 5
+
 class Store:
     def __init__(self, directory):
         self.directory = Path(directory)
@@ -157,21 +159,16 @@ class Store:
                 day = current["day"]
             confirmed = con.execute("SELECT COUNT(*) FROM referrals WHERE inviter=? AND confirmed=1",
                                     (user,)).fetchone()[0]
-            if private and (confirmed < 40 or not subscribed):
+            if not subscribed or private and confirmed < 40:
                 return False
             cost = 2 if private else 1
             weight, direct = con.execute(
                 "SELECT COALESCE(SUM(cost),0),COALESCE(SUM(private),0) FROM daily_requests "
                 "WHERE user=? AND day=? AND job<>?", (user, day, job),
             ).fetchone()
-            if weight + cost > 15 + 2 * confirmed or private and direct >= 40:
+            if weight + cost > BASE_DAILY_REQUESTS + 2 * confirmed or private and direct >= 40:
                 return False
-            if not subscribed:
-                con.execute("INSERT OR IGNORE INTO quota VALUES (?,?,?,'reserved')", (user, day, job))
-                if not con.execute("SELECT 1 FROM quota WHERE job=?", (job,)).fetchone():
-                    return False
-            else:
-                con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
+            con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
             con.execute(
                 "INSERT INTO daily_requests(job,user,day,cost,private,subscribed) VALUES (?,?,?,?,?,?) "
                 "ON CONFLICT(job) DO UPDATE SET subscribed=excluded.subscribed",
