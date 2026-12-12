@@ -5,6 +5,11 @@ import re
 SUBSCRIPT = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
 SUPERSCRIPT = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
 
+MATH_SPANS = re.compile(
+    r"(?<!\\)\$\$([\s\S]+?)\$\$|(?<![\\$])\$(?![\s$])([^$\n]+?)(?<!\s)\$(?![\d$])"
+    r"|\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]"
+)
+
 
 def _delimited_formula(match):
     formula = next(group for group in match.groups() if group is not None).strip()
@@ -18,11 +23,7 @@ def _delimited_formula(match):
 
 
 def readable(text):
-    text = re.sub(
-        r"(?<!\\)\$\$([\s\S]+?)\$\$|(?<![\\$])\$(?![\s$])([^$\n]+?)(?<!\s)\$(?![\d$])"
-        r"|\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]",
-        _delimited_formula, text,
-    )
+    text = MATH_SPANS.sub(_delimited_formula, text)
     text = re.sub(r"(?<=[0-9])\{([,.])\}(?=[0-9])", r"\1", text)
     text = re.sub(r"\\+(?:quad|qquad)\b|\\+[,;: ]", " ", text)
     text = text.replace(r"\*", "·")

@@ -160,7 +160,7 @@ def test_quota_two_groups_and_delivery(tmp_path):
                          if method == "sendMessage" and data["text"] == WAITING)
     assert calls[waiting_index][1]["message_thread_id"] == 12
     assert next(i for i, (method, _) in enumerate(calls) if method == "download") > waiting_index
-    assert any(method == "editMessageText" for method, _ in calls)
+    assert any(method == "editMessageMedia" for method, _ in calls)
     asyncio.run(run_one(service, message(number=2, chat=-1002, photo=True), 2))
     assert service.solver.calls == 1
     assert len([1 for method, _ in service.telegram.calls if method == "download"]) == 1
@@ -1307,3 +1307,25 @@ def test_readable_telegram_dollar_math_and_chemistry():
     )
     assert readable(r"$$w=\frac{40}{0{,}868}\approx46{,}083.$$").startswith("w=(40)/(0,868)")
     assert readable("Цена $5 и $10") == "Цена $5 и $10"
+
+
+def test_long_solutions_use_png_and_text_override_is_honored():
+    from cube.bot import solution_format
+    from cube.solver import Section
+
+    short = Answer(title="Ответ", format="text", sections=[Section(text="6")])
+    detailed = short.model_copy(update={"sections": [Section(text="Решение. " * 120)]})
+    assert solution_format(short, "2+2×2", False) == "text"
+    assert solution_format(short, "реши", True) == "png"
+    assert solution_format(detailed, "реши №27", False) == "png"
+    assert solution_format(detailed, "ответь только текстом", True) == "text"
+
+
+def test_page_splitting_preserves_display_formula():
+    from cube.render import solution_fragments
+
+    formula = r"$$m=\frac{40}{0{,}868}$$"
+    text = "пояснение " * 124 + formula + " вывод " * 50
+    fragments = list(solution_fragments(text))
+    assert "".join(fragments) == text
+    assert sum(formula in fragment for fragment in fragments) == 1

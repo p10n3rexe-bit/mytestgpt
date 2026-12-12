@@ -3,6 +3,7 @@ import hashlib
 import html
 import json
 import logging
+import re
 import secrets
 import time
 from datetime import datetime
@@ -29,6 +30,16 @@ USED = (
 )
 TEMPORARY = "Не удалось проверить подписки. Повторите обращение позже."
 LOG = logging.getLogger("cube.bot")
+
+
+def solution_format(answer, request, has_images):
+    if re.search(r"(?i)\b(?:ответь|реши|пришли|отправь)\s+(?:только\s+)?текстом\b|\bбез\s+(?:картинки|фото)\b", request):
+        return "text"
+    if re.search(r"(?i)\b(?:ответь|пришли|отправь)\s+(?:решение\s+)?(?:фото|картинкой|png)\b", request):
+        return "png"
+    if has_images or len(answer.plain()) >= 950 or len(answer.sections) >= 3:
+        return "png"
+    return answer.format
 
 
 class QuotaReached(Unavailable):
@@ -463,6 +474,9 @@ class Bot:
                     return
                 if answer is None:
                     raise Unavailable("Не удалось подготовить ответ.")
+                answer = answer.model_copy(update={
+                    "format": solution_format(answer, input_data["text"], bool(images)),
+                })
                 stored_result = json.dumps({
                     "policy": VERSION, "grade": lesson.grade, "answer": answer.model_dump(),
                 }, ensure_ascii=False)

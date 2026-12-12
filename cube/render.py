@@ -9,6 +9,7 @@ from pathlib import Path
 from playwright.async_api import async_playwright
 
 from .solver import SUBJECTS
+from .telegram_format import MATH_SPANS
 
 
 CSS = """
@@ -22,6 +23,8 @@ b.number{display:inline-block;background:#09676c;color:white;padding:2px 9px;mar
 table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:20px;margin-top:12px}
 figure{margin:18px 0;padding:8px;background:#f4fafb}figure svg{width:100%;display:block;font:15px sans-serif}
 figcaption{text-align:center;font-size:19px}
+.katex-display{margin:.65em 0;white-space:normal}.katex-display .katex{font-size:1.04em}
+footer{margin-top:32px;padding-top:12px;border-top:1px solid #d5e4e6;color:#4d666b;font-size:16px;text-align:right}
 td,th{border:1px solid #91b3b6;padding:8px 10px;text-align:left}th{background:#dff4f5}
 """
 
@@ -39,6 +42,28 @@ def slices(text, size):
         yield text
 
 
+def solution_fragments(text):
+    spans = list(MATH_SPANS.finditer(text))
+    position = 0
+    for part in slices(text, 1250):
+        end = position + len(part)
+        if position < end and not any(span.start() < end < span.end() for span in spans):
+            yield text[position:end]
+            position = end
+        else:
+            break
+    if position < len(text):
+        # Break remaining text only between complete math spans.
+        while position < len(text):
+            end = min(position + 1250, len(text))
+            for span in spans:
+                if span.start() < end < span.end():
+                    end = span.start() if span.start() > position else span.end()
+                    break
+            yield text[position:end]
+            position = end
+
+
 def pages(answer):
     esc = html.escape
     meta = " / ".join(filter(None, [
@@ -51,7 +76,7 @@ def pages(answer):
     for section_index, section in enumerate(answer.sections):
         number = f'<b class="number">{esc(section.number)}</b>' if section.number else ""
         heading = f"<h2>{number}{esc(section.heading)}</h2>" if number or section.heading else ""
-        for fragment in slices(section.text, 1250):
+        for fragment in solution_fragments(section.text):
             body = re.sub(r"(Ответ:|Дано:|Решение:|Найти:)", r"<strong>\1</strong>", esc(fragment))
             blocks.append((len(fragment), section_index, heading, f"<p>{body}</p>"))
         if section.table:
@@ -83,10 +108,13 @@ def pages(answer):
         weight += length
     if current:
         result.append(header + "".join(current))
+    if len(result) > 1:
+        return [page + f"<footer>Страница {number} из {len(result)}</footer>"
+                for number, page in enumerate(result, 1)]
     return result
 
 FORMULAS = r"""() => {
-  const pattern = /\\\(([\s\S]*?)\\\)|\\\[([\s\S]*?)\\\]/g;
+  const pattern = /(?<!\\)\$\$([\s\S]+?)\$\$|(?<![\\$])\$(?![\s$])([^$\n]+?)(?<!\s)\$(?![\d$])|\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]/g;
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   const nodes = [];
   while (walker.nextNode()) {
@@ -102,8 +130,9 @@ FORMULAS = r"""() => {
     for (const match of matches) {
       fragment.append(cell.data.slice(offset, match.index));
       const span = document.createElement('span');
-      katex.render(match[1] ?? match[2], span, {
-        displayMode: Boolean(match[2]), trust: false, throwOnError: false, maxExpand: 100, maxSize: 10
+      const formula = match[1] ?? match[2] ?? match[3] ?? match[4];
+      katex.render(formula.replace(/\\\*/g, '\\cdot '), span, {
+        displayMode: match[1] !== undefined || match[4] !== undefined, trust: false, throwOnError: false, maxExpand: 100, maxSize: 10
       });
       fragment.append(span);
       offset = match.index + match[0].length;
