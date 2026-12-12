@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from .membership import Banned, banned, channel_event, mark_bot_rights, record_off_topic, topic_banned, welcome_transition
 from .render import slices
 from .school import BAN, VERSION, Lesson, OffTopic, command, local_response
-from .solver import Answer, RelayUnavailable, Unavailable
+from .solver import Answer, ProviderError, RelayUnavailable, Unavailable
 from .telegram_format import html_reply, readable
 from .telegram import Rejected, UnknownDelivery, mention_text, subscribed
 
@@ -37,6 +37,9 @@ LOG = logging.getLogger("cube.bot")
 
 
 REPLY_WINDOW_SECONDS = 60
+PHOTO_REPLY_WINDOW_SECONDS = 120
+TIMEOUT_NOTICE = "Не успел подготовить ответ. Отправьте запрос ещё раз."
+RELAY_NOTICE = "Сервис решения временно недоступен. Попробуйте чуть позже."
 DELIVERY_RESERVE_SECONDS = 3
 RENDER_RESERVE_SECONDS = 7
 
@@ -49,10 +52,14 @@ def requested_photo(request):
     )) and not re.search(r"(?i)\bбез\s+(?:картинки|фото)\b", request)
 
 
+def requested_text(request):
+    return bool(re.search(r"(?i)\b(?:ответь|реши|пришли|отправь)\s+(?:(?:ответ|решение|только)\s+)*текстом\b|\bбез\s+(?:картинки|фото)\b", request))
+
+
 def solution_format(answer, request, has_images):
     if requested_photo(request):
         return "png"
-    if re.search(r"(?i)\b(?:ответь|реши|пришли|отправь)\s+(?:(?:ответ|решение|только)\s+)*текстом\b|\bбез\s+(?:картинки|фото)\b", request):
+    if requested_text(request):
         return "text"
     if has_images or len(answer.plain()) >= 950 or len(answer.sections) >= 3:
         return "png"
@@ -536,10 +543,17 @@ class Bot:
                     self.store.finish(job["id"], False)
 
     async def process(self, job):
-        remaining = max(0, job["created"] + REPLY_WINDOW_SECONDS - time.time())
+        payload = json.loads(job["input"]) if job["state"] in {"queued", "resume"} else None
+        if payload is not None:
+            request = payload.get("format_request", payload["text"])
+            photo = requested_photo(request) or bool(payload["photos"] and not requested_text(request))
+        else:
+            photo = json.loads(job["output"])["answer"]["format"] == "png"
+        started = job["created"]
+        deadline = started + (PHOTO_REPLY_WINDOW_SECONDS if photo else REPLY_WINDOW_SECONDS)
         try:
-            async with asyncio.timeout(remaining):
-                await self.process_job(job)
+            async with asyncio.timeout(max(0, deadline - time.time())) as window:
+                await self.process_job(job, deadline, window)
         except TimeoutError:
             saved, = self.store.rows("SELECT state,waiting,progress FROM jobs WHERE id=?", (job["id"],))
             if saved["state"] in {"done", "failed"}:
@@ -547,20 +561,20 @@ class Bot:
             if saved["state"] in {"waiting", "delivery"} or saved["progress"]:
                 self.store.run("UPDATE jobs SET state='uncertain',input=NULL WHERE id=?", (job["id"],))
                 return
-            self.store.finish(job["id"], False)
-            if saved["waiting"]:
-                try:
-                    async with asyncio.timeout(DELIVERY_RESERVE_SECONDS):
-                        await self.telegram.call("deleteMessage", {
-                            "chat_id": job["chat"], "message_id": saved["waiting"],
-                        })
-                except (Rejected, UnknownDelivery, TimeoutError):
-                    pass
+            LOG.warning("Истёк лимит ответа: state=%s elapsed=%.1fs", saved["state"], time.time() - started)
+            await self.fail_request(job | {"waiting": saved["waiting"]}, TIMEOUT_NOTICE)
 
-    async def process_job(self, job):
+    async def fail_request(self, job, message):
+        self.store.finish(job["id"], False)
+        try:
+            async with asyncio.timeout(DELIVERY_RESERVE_SECONDS):
+                await self.status(job, message)
+        except (Rejected, UnknownDelivery, TimeoutError):
+            pass
+
+    async def process_job(self, job, deadline, window):
         job_id = job["id"]
         chat = job["chat"]
-        deadline = job["created"] + REPLY_WINDOW_SECONDS
         private = chat == job["user"]
         if not private and chat not in self.config.groups:
             if job["progress"]:
@@ -572,7 +586,7 @@ class Bot:
                 raise Banned(BAN)
             if job["state"] in {"queued", "resume"}:
                 if time.time() >= deadline - DELIVERY_RESERVE_SECONDS:
-                    raise RelayUnavailable("Истёк лимит времени задания в очереди.")
+                    raise TimeoutError
                 if not job["waiting"]:
                     if not self.store.run(
                         "UPDATE jobs SET state='waiting' WHERE id=? AND state='queued'", (job_id,)
@@ -602,17 +616,14 @@ class Bot:
                     if not self.authorize(job, channels):
                         raise QuotaReached(channels, private)
 
-                remaining = deadline - time.time() - DELIVERY_RESERVE_SECONDS - RENDER_RESERVE_SECONDS
+                remaining = deadline - time.time() - DELIVERY_RESERVE_SECONDS
                 if remaining <= 0:
-                    raise RelayUnavailable("Не осталось времени на обработку задания.")
-                try:
-                    async with asyncio.timeout(remaining):
-                        if private:
-                            answer, question = await self.solver.solve_private(job_id, input_data["text"], images)
-                        else:
-                            answer, question = await self.solver.solve(job_id, input_data["text"], images, lesson, before_model)
-                except TimeoutError:
-                    raise RelayUnavailable("Истёк общий лимит ожидания Relay.fast.") from None
+                    raise TimeoutError
+                async with asyncio.timeout(remaining):
+                    if private:
+                        answer, question = await self.solver.solve_private(job_id, input_data["text"], images)
+                    else:
+                        answer, question = await self.solver.solve(job_id, input_data["text"], images, lesson, before_model)
                 if isinstance(question, OffTopic):
                     question = self.off_topic_warning(job, question)
                 if question:
@@ -626,6 +637,10 @@ class Bot:
                 })
                 api_photo = None
                 if answer.format == "png":
+                    photo_deadline = job["created"] + PHOTO_REPLY_WINDOW_SECONDS
+                    if photo_deadline > deadline:
+                        window.reschedule(asyncio.get_running_loop().time() + max(0, photo_deadline - time.time()))
+                        deadline = photo_deadline
                     image_budget = deadline - time.time() - DELIVERY_RESERVE_SECONDS - RENDER_RESERVE_SECONDS
                     if image_budget > 0:
                         try:
@@ -696,13 +711,10 @@ class Bot:
                 except (Rejected, UnknownDelivery):
                     pass
         except RelayUnavailable as error:
-            LOG.warning("Задание Relay.fast не завершено: %s", type(error).__name__)
-            self.store.finish(job_id, False)
-            if job["waiting"]:
-                try:
-                    await self.telegram.call("deleteMessage", {"chat_id": chat, "message_id": job["waiting"]})
-                except (Rejected, UnknownDelivery):
-                    pass
+            status = error.status if isinstance(error, ProviderError) else None
+            LOG.warning("Задание Relay.fast не завершено: %s http=%s elapsed=%.1fs",
+                        type(error).__name__, status, time.time() - job["created"])
+            await self.fail_request(job, RELAY_NOTICE)
         except (Rejected, Unavailable, ValueError) as error:
             if self.store.rows("SELECT 1 FROM jobs WHERE id=? AND progress>0", (job_id,)):
                 raise UnknownDelivery("partial") from None
