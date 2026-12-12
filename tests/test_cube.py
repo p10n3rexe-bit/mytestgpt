@@ -1188,3 +1188,19 @@ def test_relay_uncertain_or_refused_request_does_not_dispatch_reserve(tmp_path, 
     asyncio.run(scenario())
     assert calls == ["primary"]
     assert store.rows("SELECT state,micros FROM spending") == [{"state": expected, "micros": 100000}]
+
+
+def test_world_basemap_projects_routes_at_both_sides_of_dateline():
+    from cube.diagram import Diagram, Point, split_world_segment
+
+    a, b = Point(x=170, y=50), Point(x=-170, y=60)
+    assert split_world_segment(a, b) == [
+        ((170.0, 50.0), (180, 55.0)), ((-180, 55.0), (-170.0, 60.0)),
+    ]
+    assert len(split_world_segment(Point(x=180, y=50), Point(x=-180, y=60))) == 2
+    svg = Diagram.model_validate({
+        "title": "Маршрут", "mode": "geographic", "basemap": "world",
+        "paths": [{"points": [a.model_dump(), b.model_dump()]}],
+    }).svg()
+    assert "Суша: Natural Earth 1:110 млн" in svg
+    assert 'stroke="#09676c"' in svg

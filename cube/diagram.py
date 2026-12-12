@@ -12,11 +12,25 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 Coordinate = Annotated[float, Field(ge=-1_000_000, le=1_000_000, allow_inf_nan=False)]
 
 
-@lru_cache(maxsize=1)
-def belarus_outline():
-    data = json.loads(FilePath(__file__).with_name("map_data").joinpath("belarus.json").read_text())
+@lru_cache(maxsize=2)
+def basemap_outline(name):
+    filename = {"belarus": "belarus.json", "world": "world.json"}[name]
+    data = json.loads(FilePath(__file__).with_name("map_data").joinpath(filename).read_text())
     polygons = [data["coordinates"]] if data["type"] == "Polygon" else data["coordinates"]
     return tuple(tuple(tuple(point) for point in ring) for polygon in polygons for ring in polygon)
+
+
+def belarus_outline():
+    return basemap_outline("belarus")
+
+
+def split_world_segment(a, b):
+    if abs(b.x - a.x) <= 180:
+        return [((a.x, a.y), (b.x, b.y))]
+    boundary = 180 if a.x > b.x else -180
+    span = b.x + 2 * boundary - a.x
+    latitude = a.y + (b.y - a.y) * ((boundary - a.x) / span) if span else a.y
+    return [((a.x, a.y), (boundary, latitude)), ((-boundary, latitude), (b.x, b.y))]
 
 
 class Point(BaseModel):
@@ -39,20 +53,24 @@ class Diagram(BaseModel):
     paths: list[Path] = Field(min_length=1, max_length=12)
     mode: Literal["cartesian", "geographic", "technical"] = "cartesian"
     unit: Literal["mm", "cm", "m"] | None = None
-    basemap: Literal["belarus"] | None = None
+    basemap: Literal["belarus", "world"] | None = None
 
     @model_validator(mode="after")
     def check_coordinates(self):
         points = [point for path in self.paths for point in path.points]
-        if self.basemap and (self.mode != "geographic" or any(
-            not (21 <= p.x <= 34 and 50 <= p.y <= 58) for p in points
-        )):
+        if self.basemap and self.mode != "geographic":
+            raise ValueError("Подложка доступна только в географическом режиме")
+        if self.basemap == "belarus" and any(not (21 <= p.x <= 34 and 50 <= p.y <= 58) for p in points):
             raise ValueError("Подложка Беларуси доступна для географических точек региона")
         if self.mode == "geographic":
             if self.unit or any(abs(p.x) > 180 or abs(p.y) > 85 for p in points):
                 raise ValueError("Широта должна быть от −85° до 85°, долгота от −180° до 180°")
-            if max(p.x for p in points) - min(p.x for p in points) > 180:
-                raise ValueError("Схема пересекает антимеридиан либо охватывает более полушария")
+            if self.basemap == "world":
+                if any(path.closed and any(abs(a.x - b.x) > 180 for a, b in self.segments(path))
+                       for path in self.paths):
+                    raise ValueError("Замкнутый контур через антимеридиан нужно разбить на части")
+            elif max(p.x for p in points) - min(p.x for p in points) > 180:
+                raise ValueError("Для маршрута через антимеридиан выберите подложку мира")
         elif (self.mode == "technical") != bool(self.unit):
             raise ValueError("Укажите единицу измерения для технической схемы")
         if self.mode == "technical" and sum(len(path.points) for path in self.paths) > 24:
@@ -84,19 +102,22 @@ class Diagram(BaseModel):
 
     def svg(self):
         points = [point for path in self.paths for point in path.points]
-        outline = belarus_outline() if self.basemap else ()
+        outline = basemap_outline(self.basemap) if self.basemap else ()
         region = [(point.x, point.y) for point in points]
         region.extend(pair for ring in outline for pair in ring)
         ys = [y for _, y in region]
         is_map = self.mode == "geographic"
-        longitude_scale = cos(radians((min(ys) + max(ys)) / 2)) if is_map else 1.0
+        world = self.basemap == "world"
+        longitude_scale = cos(radians((min(ys) + max(ys)) / 2)) if is_map and not world else 1.0
         xs = [x * longitude_scale for x, _ in region]
         show_axes = self.axes and not is_map
         if show_axes:
             xs.append(0)
             ys.append(0)
         left, right, bottom, top = min(xs), max(xs), min(ys), max(ys)
-        width, height, margin = 960, 440, 58
+        if world:
+            left, right, bottom, top = -180, 180, -90, 90
+        width, height, margin = 960, 440, 35 if world else 58
         dx, dy = right - left, top - bottom
         scale = min((width - 2 * margin) / max(dx, 1e-12),
                     (height - 2 * margin) / max(dy, 1e-12))
@@ -132,7 +153,14 @@ class Diagram(BaseModel):
             coordinates = [project(point.x, point.y) for point in path.points]
             vertices = " ".join(f"{x:.2f},{y:.2f}" for x, y in coordinates)
             tag = "polygon" if path.closed else "polyline"
-            svg.append(f'<{tag} points="{vertices}" stroke="{color}" stroke-width="2.5" fill="none"/>')
+            if world and not path.closed:
+                segments = [f"M {x1:.2f} {y1:.2f} L {x2:.2f} {y2:.2f}"
+                            for a, b in self.segments(path)
+                            for start, end in split_world_segment(a, b)
+                            for (x1, y1), (x2, y2) in [(project(*start), project(*end))]]
+                svg.append(f'<path d="{" ".join(segments)}" stroke="{color}" stroke-width="2.5" fill="none"/>')
+            else:
+                svg.append(f'<{tag} points="{vertices}" stroke="{color}" stroke-width="2.5" fill="none"/>')
             if self.mode == "technical":
                 for a, b in self.segments(path):
                     x, y = project((a.x + b.x) / 2, (a.y + b.y) / 2)
@@ -151,7 +179,7 @@ class Diagram(BaseModel):
             caption += " · Равнопромежуточная схема по заданным координатам"
             svg.append('<text x="905" y="35" text-anchor="middle">↑ С</text>')
             if outline:
-                caption += " · Границы: Natural Earth 1:50 млн"
+                caption += " · Суша: Natural Earth 1:110 млн" if world else " · Границы: Natural Earth 1:50 млн"
         if self.mode == "technical":
             caption += " · Размеры по заданным координатам"
         return f'<figure>{"".join(svg)}</svg><figcaption>{caption}</figcaption></figure>'
