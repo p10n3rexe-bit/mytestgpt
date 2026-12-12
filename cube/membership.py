@@ -8,8 +8,29 @@ class Banned(Rejected):
     pass
 
 
+def topic_banned(store, user):
+    return store.rows("SELECT COUNT(*) AS n FROM topic_warnings WHERE user=?", (user,))[0]["n"] >= 5
+
+
 def banned(store, user):
-    return bool(store.rows("SELECT 1 FROM strikes WHERE user=? AND banned_at IS NOT NULL", (user,)))
+    return topic_banned(store, user) or bool(store.rows(
+        "SELECT 1 FROM strikes WHERE user=? AND banned_at IS NOT NULL", (user,)
+    ))
+
+
+def record_off_topic(store, job, targets):
+    with store.transaction() as con:
+        user = job["user"]
+        count = con.execute("SELECT COUNT(*) FROM topic_warnings WHERE user=?", (user,)).fetchone()[0]
+        if count < 5 and con.execute(
+            "INSERT OR IGNORE INTO topic_warnings VALUES (?,?)", (job["id"], user)
+        ).rowcount:
+            count += 1
+            if count == 5:
+                con.executemany("INSERT INTO topic_ban_targets(user,chat) VALUES (?,?)",
+                                [(user, chat) for chat in targets])
+        return count
+
 
 
 def channel_event(store, channel, event, update_id):

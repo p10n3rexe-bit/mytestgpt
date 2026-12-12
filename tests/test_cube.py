@@ -85,6 +85,12 @@ class FakeSolver:
         return self.result, None
 
 
+    async def generate_photo(self, *_):
+        from cube.solver import RelayUnavailable
+
+        raise RelayUnavailable("mock")
+
+
 class FakeRenderer:
     async def render(self, _):
         return [b"page1", b"page2"]
@@ -387,10 +393,9 @@ def test_paid_pending_after_timeout(tmp_path):
     cfg = config()
     cfg.env["RELAY_API_KEY"] = "mock-relay"
     store = Store(tmp_path)
-    registry = [{"id": "deepseek-v4.1-flash", "enabled": True, "verified_at": "2099-12-01",
+    registry = [{"id": "gpt-6.2-sol", "enabled": True, "verified_at": "2099-12-01",
                  "upper_request_micros": 9_000_000, "vision": False, "max_input_bytes": 1000,
                  "max_output_tokens": 200, "verified_difficulty": {"math": 5}}]
-    registry.append(registry[0] | {"id": "gpt-6.2-astra"})
     store.run("INSERT INTO kv VALUES ('models',?)", (json.dumps(registry),))
     analysis = Analysis(tasks=[Task(subject="math", difficulty=4,
                                   extracted_condition="Синтетическое условие", visual_required=False)])
@@ -1043,18 +1048,14 @@ def test_orthographic_views_share_scale_and_reject_invalid_wireframes():
 def test_relay_subject_routes():
     from cube.routes import models_for
 
-    assert models_for("chemistry", "Растворимость") == ("deepseek-v4.1-flash", "gpt-6.2-astra")
-    assert models_for("informatics", "Циклы") == ("deepseek-v4.1-flash", "gpt-6.2-sol", "claude-sonnet-5-5")
-    assert models_for("informatics", "Сложный код")[0] == "claude-sonnet-5-5"
-    assert models_for("biology", "Скрещивание")[0] == "deepseek-v4.1-flash"
-    assert models_for("foreign_language", "Эссе")[0] == "claude-haiku-5-5"
-    assert models_for("art", "Эпоха Возрождения")[0] == "glm-5.3-flash"
-    assert models_for("geography", "Контурная карта")[0] == "gemini-4-hydrogen"
-    assert models_for("chemistry", "Фото", visual=True) == ("gemini-4-hydrogen",)
-    assert models_for("history", "ЦЭ")[0] == "gpt-6.2-astra"
+    from cube.school import REGISTRY
+
+    for subject in REGISTRY:
+        assert models_for(subject, "Условие") == ("gpt-6.2-sol",)
+        assert models_for(subject, "Фото", visual=True) == ("gpt-6.2-sol",)
 
 
-def test_relay_only_photo_analysis_then_subject_fallback(tmp_path):
+def test_relay_photo_analysis_solution_and_verification_use_sol(tmp_path):
     from cube.school import Lesson
 
     cfg = config()
@@ -1073,9 +1074,8 @@ def test_relay_only_photo_analysis_then_subject_fallback(tmp_path):
                       "complete_transcript": True, "subject_id": "chemistry",
                       "tasks": [{"subject": "chemistry", "difficulty": 4,
                                  "extracted_condition": "Найдите массу соли", "visual_required": False}]}
-        elif model == "deepseek-v4.1-flash":
-            return httpx.Response(404)
-        elif model == "gpt-6.2-astra":
+        elif len(calls) == 2:
+            assert "Химия" in payload["messages"][0]["content"]
             result = {"title": "Растворимость", "format": "png", "sections": [{"text": "Решение по условию."}]}
         else:
             result = {"accepted": True, "issue": ""}
@@ -1090,8 +1090,7 @@ def test_relay_only_photo_analysis_then_subject_fallback(tmp_path):
             assert question is None and response.format == "png" and response.grade == 10
 
     asyncio.run(scenario())
-    assert calls == ["gemini-4-hydrogen", "deepseek-v4.1-flash", "gpt-6.2-astra", "grok-4.7"]
-    assert store.rows("SELECT state,micros FROM spending WHERE id='photo~1'") == [{"state": "rejected", "micros": 0}]
+    assert calls == ["gpt-6.2-sol"] * 3
 
 
 def test_relay_failure_removes_waiting_and_does_not_send_error(tmp_path, monkeypatch):
@@ -1128,7 +1127,9 @@ def test_readable_math_and_html_delivery(tmp_path, monkeypatch):
     assert "CuCl₂, 1 &lt; 2" in edit["text"] and "<b>Ответ:" in edit["text"]
 
 
-def test_relay_rate_limit_survives_solver_restart_and_skips_primary(tmp_path, monkeypatch):
+def test_relay_rate_limit_survives_solver_restart_and_pauses_sol(tmp_path, monkeypatch):
+    from cube.solver import RelayUnavailable
+
     cfg = config()
     cfg.env["RELAY_API_KEY"] = "mock-relay"
     now = [1_800_000_000]
@@ -1138,7 +1139,7 @@ def test_relay_rate_limit_survives_solver_restart_and_skips_primary(tmp_path, mo
     def provider(request):
         model = json.loads(request.content)["model"]
         calls.append(model)
-        if model == "primary":
+        if len(calls) == 1:
             return httpx.Response(429, headers={"Retry-After": "30"})
         return httpx.Response(200, json={"choices": [{
             "message": {"content": answer().model_dump_json()}, "finish_reason": "stop",
@@ -1146,14 +1147,16 @@ def test_relay_rate_limit_survives_solver_restart_and_skips_primary(tmp_path, mo
 
     async def scenario():
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
-            for job in ("one", "two", "three"):
-                solver = Solver(cfg, Store(tmp_path), client)
-                assert await solver.relay_request("system", "question", Answer,
-                                                  models=("primary", "reserve"), job=job) == answer()
+            for job in ("one", "two"):
+                with pytest.raises(RelayUnavailable):
+                    await Solver(cfg, Store(tmp_path), client).relay_request("system", "question", Answer, job=job)
                 now[0] += 15
+            assert await Solver(cfg, Store(tmp_path), client).relay_request(
+                "system", "question", Answer, job="three"
+            ) == answer()
 
     asyncio.run(scenario())
-    assert calls == ["primary", "reserve", "reserve", "primary", "reserve"]
+    assert calls == ["gpt-6.2-sol"] * 2
     assert Store(tmp_path).rows("SELECT state,micros FROM spending WHERE id='one'") == [
         {"state": "rejected", "micros": 0},
     ]
@@ -1182,11 +1185,11 @@ def test_relay_uncertain_or_refused_request_does_not_dispatch_reserve(tmp_path, 
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
             with pytest.raises(RelayUnavailable):
                 await Solver(cfg, store, client).relay_request(
-                    "system", "question", Answer, models=("primary", "reserve"), job="test",
+                    "system", "question", Answer, job="test",
                 )
 
     asyncio.run(scenario())
-    assert calls == ["primary"]
+    assert calls == ["gpt-6.2-sol"]
     assert store.rows("SELECT state,micros FROM spending") == [{"state": expected, "micros": 100000}]
 
 
@@ -1206,16 +1209,27 @@ def test_world_basemap_projects_routes_at_both_sides_of_dateline():
     assert 'stroke="#09676c"' in svg
 
 
-def test_relay_photo_uses_configured_vision_model(tmp_path, monkeypatch):
-    from unittest.mock import AsyncMock
+def test_relay_generates_photo_with_responses_tool(tmp_path):
+    import base64
 
     cfg = config()
-    cfg.env["RELAY_VISION_MODEL"] = "mock-vision"
-    solver = Solver(cfg, Store(tmp_path), None)
-    request = AsyncMock()
-    monkeypatch.setattr(solver, "relay_request", request)
-    asyncio.run(solver.analysis("Условие", [b"\xff\xd8\xffmock"]))
-    assert request.await_args.kwargs["models"] == ("mock-vision",)
+    cfg.env["RELAY_API_KEY"] = "mock-relay"
+    image = b"\xff\xd8\xfftest"
+
+    def provider(request):
+        assert request.url.path == "/v1/responses"
+        data = json.loads(request.content)
+        assert data["model"] == "gpt-6.2-sol"
+        assert data["tool_choice"] == {"type": "image_generation"}
+        return httpx.Response(200, json={"status": "completed", "output": [
+            {"type": "image_generation_call", "result": base64.b64encode(image).decode()},
+        ]})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            assert await Solver(cfg, Store(tmp_path), client).generate_photo(answer(), "photo") == image
+
+    asyncio.run(scenario())
 
 
 def test_relay_diagnostics_redact_unknown_error_code():
@@ -1225,34 +1239,25 @@ def test_relay_diagnostics_redact_unknown_error_code():
     assert safe_provider_code(httpx.Response(403, json={"error": {"code": "private-token", "message": "secret"}})) is None
 
 
-def test_relay_source_specific_403_tries_reserve_but_other_403_stops(tmp_path):
+@pytest.mark.parametrize("code", ["model_not_on_source", "permission_denied"])
+def test_relay_403_stops_sol_request(tmp_path, code):
+    from cube.solver import ProviderError
+
     cfg = config()
     cfg.env["RELAY_API_KEY"] = "mock-relay"
     seen = []
 
     def provider(request):
-        model = json.loads(request.content)["model"]
-        seen.append(model)
-        if model == "reserve":
-            return httpx.Response(200, json={"choices": [{
-                "message": {"content": answer().model_dump_json()}, "finish_reason": "stop",
-            }]})
-        code = "model_not_on_source" if model == "primary" else "permission_denied"
+        seen.append(json.loads(request.content)["model"])
         return httpx.Response(403, json={"error": {"code": code}})
 
     async def scenario():
-        from cube.solver import ProviderError
-
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
-            solver = Solver(cfg, Store(tmp_path), client)
-            assert await solver.relay_request("system", "question", Answer,
-                                              models=("primary", "reserve"), job="one") == answer()
             with pytest.raises(ProviderError):
-                await solver.relay_request("system", "question", Answer,
-                                           models=("blocked", "reserve"), job="two")
+                await Solver(cfg, Store(tmp_path), client).relay_request("system", "question", Answer, job="one")
 
     asyncio.run(scenario())
-    assert seen == ["primary", "reserve", "blocked"]
+    assert seen == ["gpt-6.2-sol"]
 
 
 def test_relay_read_timeout_is_configurable_and_connect_stays_bounded(tmp_path):
@@ -1316,6 +1321,7 @@ def test_long_solutions_use_png_and_text_override_is_honored():
     short = Answer(title="Ответ", format="text", sections=[Section(text="6")])
     detailed = short.model_copy(update={"sections": [Section(text="Решение. " * 120)]})
     assert solution_format(short, "2+2×2", False) == "text"
+    assert solution_format(short, "пришли решение в фото", False) == "png"
     assert solution_format(short, "реши", True) == "png"
     assert solution_format(detailed, "реши №27", False) == "png"
     assert solution_format(detailed, "ответь только текстом", True) == "text"
@@ -1347,7 +1353,7 @@ def test_photo_combines_analysis_and_solution_in_one_call(tmp_path):
         solver.relay_request = AsyncMock(return_value=analysis)
         solver.verify = AsyncMock()
         result, question = await solver.solve(
-            "photo", "Реши", [b"\xff\xd8\xffmock"], Lesson(10, None, {}, "CubeBot"),
+            "photo", "Реши", [b"\xff\xd8\xffmock"], Lesson(10, "chemistry", {}, "CubeBot"),
         )
         assert question is None and result.grade == 10
         solver.relay_request.assert_awaited_once()
@@ -1368,3 +1374,92 @@ def test_overdue_queue_does_not_dispatch_model(tmp_path):
     asyncio.run(scenario())
     assert service.solver.calls == 0
     assert service.store.rows("SELECT state FROM jobs") == [{"state": "failed"}]
+
+
+def test_fifth_off_topic_question_persists_ban_and_enforces_telegram(tmp_path):
+    from cube.membership import banned
+
+    service = bot(tmp_path)
+    job = {"chat": -1001, "user": 123}
+    for number in range(1, 6):
+        request = job | {"id": f"message:{number}"}
+        reply = service.off_topic_warning(request, "Вопрос вне темы.")
+        if number < 5:
+            assert f"{number}/5" in reply
+            assert not banned(service.store, 123)
+        service.off_topic_warning(request, "Дубликат.")
+
+    assert "бессрочно" in reply
+    assert banned(Store(tmp_path), 123)
+    asyncio.run(service.enforce_topic_bans())
+    assert {data["chat_id"] for method, data in service.telegram.calls if method == "banChatMember"} == {
+        -1001, *(channel.id for channel in service.config.channels.values())
+    }
+    assert not service.store.rows("SELECT * FROM topic_ban_targets")
+
+
+def test_referral_attribution_and_shared_request_limits(tmp_path):
+    store = Store(tmp_path)
+    assert store.referral_start(100, None, "owner") == "owner"
+    assert store.referral_start(200, "owner", "new") == "new"
+    assert store.referral_start(200, "other", "ignored") == "new"
+    assert store.referral_start(100, "owner", "ignored") == "owner"
+    assert store.referral_counts(100) == (0, 1)
+    assert store.reserve_request(200, "day", "guest", False, False)
+    store.finish("guest", True)
+    assert not store.reserve_request(200, "day", "other-group", False, False)
+    assert store.referral_counts(100) == (0, 1)
+    assert store.reserve_request(200, "day", "member", False, True)
+    store.finish("member", True)
+    assert store.referral_counts(100) == (1, 0)
+    for index in range(17):
+        assert store.reserve_request(100, "day", f"group-{index}", False, True)
+    assert not store.reserve_request(100, "day", "extra", False, True)
+    assert not store.reserve_request(100, "next", "locked", True, True)
+
+
+def test_referral_unlock_private_cap_and_weighted_balance(tmp_path):
+    store = Store(tmp_path)
+    with store.transaction() as con:
+        con.executemany("INSERT INTO referrals VALUES (?,100,1)", [(i,) for i in range(200, 240)])
+    assert not store.reserve_request(100, "day", "no-subscription", True, False)
+    for index in range(40):
+        assert store.reserve_request(100, "day", f"direct-{index}", True, True)
+    assert not store.reserve_request(100, "day", "direct-40", True, True)
+    for index in range(15):
+        assert store.reserve_request(100, "day", f"group-{index}", False, True)
+    assert not store.reserve_request(100, "day", "group-15", False, True)
+    store.finish("direct-0", False)
+    assert store.reserve_request(100, "day", "retry", True, True)
+
+
+def test_private_referrals_available_before_private_questions_unlock(tmp_path):
+    service = bot(tmp_path)
+    incoming = {"chat": {"id": 123, "type": "private"}, "from": {"id": 123},
+                "message_id": 1, "text": "/referrals"}
+    asyncio.run(run_one(service, incoming))
+    assert "https://t.me/CubeBot?start=ref_" in service.telegram.calls[-1][1]["text"]
+    asyncio.run(run_one(service, incoming | {"message_id": 2, "text": "Расскажи о музыке"}, update=2))
+    assert "40 подтверждённых" in service.telegram.calls[-1][1]["text"]
+    assert not service.store.rows("SELECT id FROM jobs")
+
+
+def test_unlocked_private_answer_and_docker_denial(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    service = bot(tmp_path)
+    with service.store.transaction() as con:
+        con.executemany("INSERT INTO referrals VALUES (?,123,1)", [(i,) for i in range(200, 240)])
+    solve_private = AsyncMock(return_value=(answer(), None))
+    monkeypatch.setattr(service.solver, "solve_private", solve_private, raising=False)
+    incoming = {"chat": {"id": 123, "type": "private"}, "from": {"id": 123}, "message_id": 1}
+    asyncio.run(run_one(service, incoming | {"document": {"file_name": "Dockerfile"}}, update=1))
+    asyncio.run(run_one(service, incoming | {"message_id": 2, "text": "Создай Dockerfile"}, update=2))
+    solve_private.assert_not_awaited()
+    asyncio.run(run_one(
+        service, incoming | {"message_id": 3, "text": "Посоветуй музыку для прогулки"}, update=3,
+    ))
+    solve_private.assert_awaited_once()
+    assert service.store.rows("SELECT cost,private,used FROM daily_requests") == [
+        {"cost": 2, "private": 1, "used": 1},
+    ]

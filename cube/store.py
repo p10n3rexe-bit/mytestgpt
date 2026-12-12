@@ -64,6 +64,27 @@ class Store:
                 channel INTEGER, user INTEGER, date INTEGER, update_id INTEGER PRIMARY KEY,
                 reason TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS topic_warnings (
+                job TEXT PRIMARY KEY, user INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS topic_warnings_user ON topic_warnings(user);
+            CREATE TABLE IF NOT EXISTS topic_ban_targets (
+                user INTEGER NOT NULL, chat INTEGER NOT NULL, retry_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY(user,chat)
+            );
+            CREATE TABLE IF NOT EXISTS referral_links (
+                user INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS referrals (
+                invitee INTEGER PRIMARY KEY, inviter INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
+                CHECK(invitee<>inviter)
+            );
+            CREATE INDEX IF NOT EXISTS referrals_inviter ON referrals(inviter,confirmed);
+            CREATE TABLE IF NOT EXISTS daily_requests (
+                job TEXT PRIMARY KEY, user INTEGER NOT NULL, day TEXT NOT NULL, cost INTEGER NOT NULL,
+                private INTEGER NOT NULL, subscribed INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS daily_requests_user ON daily_requests(user,day);
             CREATE TABLE IF NOT EXISTS welcomes (
                 chat INTEGER, user INTEGER, date INTEGER, present INTEGER, source TEXT,
                 PRIMARY KEY(chat,user)
@@ -107,6 +128,56 @@ class Store:
     def kv(self, key, default=None):
         rows = self.rows("SELECT value FROM kv WHERE key=?", (key,))
         return json.loads(rows[0]["value"]) if rows else default
+
+    def referral_start(self, user, code, new_code):
+        with self.transaction() as con:
+            known = con.execute(
+                "SELECT 1 FROM referral_links WHERE user=? UNION ALL SELECT 1 FROM jobs WHERE user=? LIMIT 1",
+                (user, user),
+            ).fetchone()
+            if code and not known:
+                con.execute(
+                    "INSERT OR IGNORE INTO referrals(invitee,inviter) "
+                    "SELECT ?,user FROM referral_links WHERE code=? AND user<>?", (user, code, user),
+                )
+            con.execute("INSERT OR IGNORE INTO referral_links VALUES (?,?)", (user, new_code))
+            return con.execute("SELECT code FROM referral_links WHERE user=?", (user,)).fetchone()["code"]
+
+    def referral_counts(self, user):
+        row, = self.rows(
+            "SELECT COUNT(*) AS total, COALESCE(SUM(confirmed),0) AS confirmed FROM referrals WHERE inviter=?",
+            (user,),
+        )
+        return row["confirmed"], row["total"] - row["confirmed"]
+
+    def reserve_request(self, user, day, job, private, subscribed):
+        with self.transaction() as con:
+            current = con.execute("SELECT * FROM daily_requests WHERE job=?", (job,)).fetchone()
+            if current:
+                day = current["day"]
+            confirmed = con.execute("SELECT COUNT(*) FROM referrals WHERE inviter=? AND confirmed=1",
+                                    (user,)).fetchone()[0]
+            if private and (confirmed < 40 or not subscribed):
+                return False
+            cost = 2 if private else 1
+            weight, direct = con.execute(
+                "SELECT COALESCE(SUM(cost),0),COALESCE(SUM(private),0) FROM daily_requests "
+                "WHERE user=? AND day=? AND job<>?", (user, day, job),
+            ).fetchone()
+            if weight + cost > 15 + 2 * confirmed or private and direct >= 40:
+                return False
+            if not subscribed:
+                con.execute("INSERT OR IGNORE INTO quota VALUES (?,?,?,'reserved')", (user, day, job))
+                if not con.execute("SELECT 1 FROM quota WHERE job=?", (job,)).fetchone():
+                    return False
+            else:
+                con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
+            con.execute(
+                "INSERT INTO daily_requests(job,user,day,cost,private,subscribed) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(job) DO UPDATE SET subscribed=excluded.subscribed",
+                (job, user, day, cost, private, subscribed),
+            )
+            return True
 
     def reserve_quota(self, user, day, job):
         with self.transaction() as con:
@@ -204,8 +275,15 @@ class Store:
     def _finish(con, job, success):
         if success:
             con.execute("UPDATE quota SET state='used' WHERE job=?", (job,))
+            con.execute("UPDATE daily_requests SET used=1 WHERE job=?", (job,))
+            con.execute(
+                "UPDATE referrals SET confirmed=1 WHERE confirmed=0 AND invitee IN "
+                "(SELECT user FROM daily_requests WHERE job=? AND subscribed=1 AND private=0)", (job,),
+            )
         else:
             con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
+        if not success:
+            con.execute("DELETE FROM daily_requests WHERE job=? AND used=0", (job,))
         con.execute("DELETE FROM delivery_checkpoint WHERE job=?", (job,))
         con.execute(
             "UPDATE jobs SET state=?,input=NULL,output=NULL WHERE id=?",

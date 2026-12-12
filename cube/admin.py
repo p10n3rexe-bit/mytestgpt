@@ -15,7 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import telegram_id
-from .routes import ROUTES
+from .routes import ROUTES, SOL
 from .school import REGISTRY
 from .solver import Answer, SUBJECTS
 
@@ -302,7 +302,7 @@ def build_admin(config, store, client, vault):
     @router.get("/admin/api/relay-models")
     async def relay_models(request: Request):
         auth(request)
-        return {"vision_model": config.get("RELAY_VISION_MODEL", "gemini-4-hydrogen"),
+        return {"vision_model": SOL,
                 "models": await relay_catalog()}
 
     @router.put("/admin/api/models")
@@ -471,13 +471,7 @@ def build_admin(config, store, client, vault):
                 raise HTTPException(409)
             if decision == "cancel" and row["waiting"]:
                 raise HTTPException(409, "У задания уже есть сообщение ожидания")
-            if decision == "done":
-                con.execute("UPDATE quota SET state='used' WHERE job=?", (job,))
-            else:
-                con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
-            final = "done" if decision == "done" else "failed"
-            con.execute("UPDATE jobs SET state=?,input=NULL,output=NULL WHERE id=?", (final, job))
-            con.execute("DELETE FROM delivery_checkpoint WHERE job=?", (job,))
+            store._finish(con, job, decision == "done")
             con.execute("INSERT INTO audit VALUES (?,?,?,?)", (time.time(), user, "job_" + decision, job))
         return {"ok": True}
 
