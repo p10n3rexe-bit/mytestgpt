@@ -283,6 +283,28 @@ def build_admin(config, store, client, vault):
     async def settings(request: Request, value: Settings):
         return replace("settings", value.model_dump(), auth(request, True)["user"])
 
+    async def relay_catalog():
+        key = config.get("RELAY_API_KEY")
+        if not key:
+            raise HTTPException(409, "Не настроен ключ Relay.fast")
+        try:
+            result = await client.get(config.endpoint("RELAY_BASE_URL", "https://relay.fast/v1") + "/models",
+                                      headers={"Authorization": "Bearer " + key})
+            if result.status_code in {401, 403}:
+                raise HTTPException(502, f"Relay.fast запретил запрос каталога ({result.status_code})")
+            result.raise_for_status()
+            return sorted({item["id"] for item in result.json()["data"] if isinstance(item["id"], str)})
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(502, "Не удалось получить каталог Relay.fast") from None
+
+    @router.get("/admin/api/relay-models")
+    async def relay_models(request: Request):
+        auth(request)
+        return {"vision_model": config.get("RELAY_VISION_MODEL", "gemini-4-hydrogen"),
+                "models": await relay_catalog()}
+
     @router.put("/admin/api/models")
     async def models(request: Request, value: list[Model]):
         user = auth(request, True)["user"]
@@ -292,16 +314,7 @@ def build_admin(config, store, client, vault):
         ):
             raise HTTPException(422)
         if any(model.enabled for model in value):
-            key = config.get("RELAY_API_KEY")
-            if not key:
-                raise HTTPException(409, "Не настроен ключ Relay.fast")
-            try:
-                result = await client.get(config.endpoint("RELAY_BASE_URL", "https://relay.fast/v1") + "/models",
-                                          headers={"Authorization": "Bearer " + key})
-                result.raise_for_status()
-                ids = {item["id"] for item in result.json()["data"]}
-            except Exception:
-                raise HTTPException(502, "Не удалось сверить каталог Relay.fast") from None
+            ids = set(await relay_catalog())
             if any(model.enabled and model.id not in ids for model in value):
                 raise HTTPException(409, "Модель отсутствует в каталоге")
         return replace("models", [item.model_dump() for item in value], user)
@@ -496,7 +509,7 @@ output{display:block;color:#09676c;min-height:25px}label{display:block}
 <section><details><summary>Очередь и бюджет</summary><textarea id="settings" aria-label="Настройки JSON"></textarea>
 <button data-save="settings">Сохранить</button> <button data-rollback="settings">Вернуть предыдущие</button></details></section>
 <section><details><summary>Модели Relay.fast</summary><textarea id="models" aria-label="Модели JSON"></textarea>
-<button data-save="models">Сохранить и сверить каталог</button></details></section>
+<button data-save="models">Сохранить и сверить каталог</button> <button id="relay-catalog">Показать каталог Relay.fast</button><pre id="relay-catalog-result"></pre></details></section>
 <section><details><summary>Сверка расходов Relay.fast</summary><div id="spending-review"></div></details></section>
 <section><details><summary>Предметные шаблоны</summary><textarea id="templates" aria-label="Шаблоны JSON"></textarea>
 <button data-save="templates">Сохранить</button> <button data-rollback="templates">Вернуть предыдущие</button></details></section>
@@ -511,7 +524,10 @@ async function api(path, method='GET', value) {
   const response = await fetch('/admin/api/' + path, {method, headers:{
     'X-CSRF-Token': csrf, 'Content-Type': 'application/json'
   }, body: value === undefined ? undefined : JSON.stringify(value)});
-  if (!response.ok) throw new Error('Запрос отклонён (' + response.status + ')');
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(typeof data.detail === 'string' ? data.detail : 'Запрос отклонён (' + response.status + ')');
+  }
   return response.status === 204 ? null : response.json();
 }
 function perform(action) {
@@ -580,6 +596,9 @@ document.querySelectorAll('[data-save]').forEach(button => button.onclick = perf
 document.querySelectorAll('[data-rollback]').forEach(button => button.onclick = perform(async () => {
   await api('rollback/' + button.dataset.rollback,'POST'); await refresh();
 }));
+el('relay-catalog').onclick = perform(async () => {
+  el('relay-catalog-result').textContent = JSON.stringify(await api('relay-models'), null, 2);
+});
 el('logout').onclick = perform(async () => { await api('logout','POST'); location.assign('/admin/login'); });
 async function search() {
   const q = new FormData(el('search')).get('q');

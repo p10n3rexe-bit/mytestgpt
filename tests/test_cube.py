@@ -1204,3 +1204,22 @@ def test_world_basemap_projects_routes_at_both_sides_of_dateline():
     }).svg()
     assert "Суша: Natural Earth 1:110 млн" in svg
     assert 'stroke="#09676c"' in svg
+
+
+def test_relay_photo_uses_configured_vision_model(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    cfg = config()
+    cfg.env["RELAY_VISION_MODEL"] = "mock-vision"
+    solver = Solver(cfg, Store(tmp_path), None)
+    request = AsyncMock()
+    monkeypatch.setattr(solver, "relay_request", request)
+    asyncio.run(solver.analysis("Условие", [b"\xff\xd8\xffmock"]))
+    assert request.await_args.kwargs["models"] == ("mock-vision",)
+
+
+def test_relay_diagnostics_redact_unknown_error_code():
+    from cube.solver import safe_provider_code
+
+    assert safe_provider_code(httpx.Response(403, json={"error": {"code": "model_access_denied"}})) == "model_access_denied"
+    assert safe_provider_code(httpx.Response(403, json={"error": {"code": "private-token", "message": "secret"}})) is None
