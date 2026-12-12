@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import html
 import json
@@ -9,9 +10,9 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .membership import Banned, banned, channel_event, mark_bot_rights, welcome_transition
+from .membership import Banned, banned, channel_event, mark_bot_rights, record_off_topic, topic_banned, welcome_transition
 from .render import slices
-from .school import BAN, VERSION, Lesson, command, local_response
+from .school import BAN, VERSION, Lesson, OffTopic, command, local_response
 from .solver import Answer, RelayUnavailable, Unavailable
 from .telegram_format import html_reply, readable
 from .telegram import Rejected, UnknownDelivery, mention_text, subscribed
@@ -37,11 +38,19 @@ DELIVERY_RESERVE_SECONDS = 3
 RENDER_RESERVE_SECONDS = 7
 
 
+def requested_photo(request):
+    return bool(re.search(
+        r"(?i)\b(?:в (?:виде )?(?:фото|картинки)|(?:ответь|реши|пришли|отправь|покажи|сделай)"
+        r"\s+(?:(?:ответ|решение)\s+)?(?:фото|фотографией|картинкой|изображением|png))\b",
+        request,
+    )) and not re.search(r"(?i)\bбез\s+(?:картинки|фото)\b", request)
+
+
 def solution_format(answer, request, has_images):
-    if re.search(r"(?i)\b(?:ответь|реши|пришли|отправь)\s+(?:только\s+)?текстом\b|\bбез\s+(?:картинки|фото)\b", request):
-        return "text"
-    if re.search(r"(?i)\b(?:ответь|пришли|отправь)\s+(?:решение\s+)?(?:фото|картинкой|png)\b", request):
+    if requested_photo(request):
         return "png"
+    if re.search(r"(?i)\b(?:ответь|реши|пришли|отправь)\s+(?:(?:ответ|решение|только)\s+)*текстом\b|\bбез\s+(?:картинки|фото)\b", request):
+        return "text"
     if has_images or len(answer.plain()) >= 950 or len(answer.sections) >= 3:
         return "png"
     return answer.format
@@ -72,6 +81,34 @@ class Bot:
 
     def day(self):
         return datetime.now(ZoneInfo(self.config.get("DAILY_QUOTA_TIMEZONE", "Europe/Minsk"))).date().isoformat()
+
+    def ban_message(self, user):
+        if topic_banned(self.store, user):
+            return "Доступ заблокирован бессрочно за 5 обращений вне школьной темы."
+        return BAN
+
+    def off_topic_warning(self, job, message):
+        targets = {job["chat"], *(channel.id for channel in self.config.channels.values())}
+        count = record_off_topic(self.store, job, targets)
+        if count == 5:
+            return self.ban_message(job["user"])
+        return f"{message}\n\nПредупреждение {count}/5. После пятого доступ блокируется бессрочно."
+
+    async def enforce_topic_bans(self):
+        for target in self.store.rows(
+            "SELECT user,chat FROM topic_ban_targets WHERE retry_at<=? ORDER BY retry_at LIMIT 10",
+            (time.time(),),
+        ):
+            user, chat = target["user"], target["chat"]
+            try:
+                async with asyncio.timeout(4):
+                    await self.telegram.call("banChatMember", {"chat_id": chat, "user_id": user})
+            except (Rejected, UnknownDelivery, TimeoutError) as error:
+                LOG.warning("Бан Telegram для чата %s отложен: %s", chat, type(error).__name__)
+                self.store.run("UPDATE topic_ban_targets SET retry_at=? WHERE user=? AND chat=?",
+                               (time.time() + 60, user, chat))
+            else:
+                self.store.run("DELETE FROM topic_ban_targets WHERE user=? AND chat=?", (user, chat))
 
     async def missing(self, chat, user):
         if banned(self.store, user):
@@ -193,7 +230,9 @@ class Bot:
                 f"• <b>В ответ на сообщение:</b> ответь на задание и упомяни @{username}.\n\n"
                 "<b>Доступ</b>\n"
                 "Без обеих подписок — один ответ в сутки. Ссылки на каналы ниже. "
-                "Три подтверждённые отписки приводят к блокировке."
+                "Если нужен ответ картинкой, добавь «пришли решение в фото».\n"
+                "Пять обращений вне школьной темы приводят к бессрочной блокировке. "
+                "Для подтверждённых отписок действует отдельное правило трёх страйков."
             )
             try:
                 await self.telegram.call("sendMessage", {
@@ -242,6 +281,7 @@ class Bot:
         media_group = message.get("media_group_id")
         job_id = f"{chat}:album:{user}:{media_group}" if media_group else f"{chat}:{mid}"
         thread = message.get("message_thread_id") if message.get("is_topic_message") else None
+        requested_format = text
         cited_text = ""
         if photos is None:
             cited = message.get("reply_to_message", {})
@@ -271,6 +311,8 @@ class Bot:
             service = None
             if not photos and not cited_text:
                 service = local_response(text, self.username, self.store.kv("templates", {}))
+            if isinstance(service, OffTopic):
+                service = self.off_topic_warning(job, service)
             if service or (subject and not text and not photos):
                 self.store.finish(job_id, False)
                 try:
@@ -290,7 +332,7 @@ class Bot:
                 if count >= settings.get("queue_limit", 20):
                     raise Unavailable("Очередь заполнена. Повторите обращение позже.")
                 con.execute("UPDATE jobs SET state='queued',input=? WHERE id=?",
-                            (json.dumps({"text": text, "photos": photos, "subject": subject}, ensure_ascii=False), job_id))
+                            (json.dumps({"text": text, "photos": photos, "subject": subject, "format_request": requested_format}, ensure_ascii=False), job_id))
             self.wake.set()
         except (Rejected, UnknownDelivery, Unavailable) as error:
             self.store.finish(job_id, False)
@@ -305,7 +347,7 @@ class Bot:
                 self.store.run("INSERT OR REPLACE INTO kv VALUES (?,?)", (key, json.dumps(now)))
             try:
                 await self.telegram.call("sendMessage", self.reply(job) | {
-                    "text": BAN if isinstance(error, Banned) else str(error) if isinstance(error, Unavailable) else TEMPORARY,
+                    "text": self.ban_message(user) if isinstance(error, Banned) else str(error) if isinstance(error, Unavailable) else TEMPORARY,
                 })
             except (Rejected, UnknownDelivery):
                 pass
@@ -347,7 +389,7 @@ class Bot:
             if banned(self.store, user):
                 self.store.count_access_denial(self.day(), "ban")
                 await self.telegram.call("editMessageText", {
-                    "chat_id": chat, "message_id": msg["message_id"], "text": BAN,
+                    "chat_id": chat, "message_id": msg["message_id"], "text": self.ban_message(user),
                     "reply_markup": {"inline_keyboard": []},
                 })
                 return
@@ -386,6 +428,7 @@ class Bot:
             con.execute("UPDATE jobs SET state='uncertain',input=NULL WHERE state IN ('waiting','solving','delivery')")
         offset = None
         worker = asyncio.create_task(self.worker())
+        moderation = asyncio.create_task(self.moderation_worker())
         try:
             while True:
                 try:
@@ -401,9 +444,15 @@ class Bot:
                     await asyncio.sleep(3)
         finally:
             worker.cancel()
+            moderation.cancel()
             for task in self.album_tasks:
                 task.cancel()
-            await asyncio.gather(worker, *self.album_tasks, return_exceptions=True)
+            await asyncio.gather(worker, moderation, *self.album_tasks, return_exceptions=True)
+
+    async def moderation_worker(self):
+        while True:
+            await self.enforce_topic_bans()
+            await asyncio.sleep(5)
 
     async def worker(self):
         while True:
@@ -501,6 +550,8 @@ class Bot:
                         answer, question = await self.solver.solve(job_id, input_data["text"], images, lesson, before_model)
                 except TimeoutError:
                     raise RelayUnavailable("Истёк общий лимит ожидания Relay.fast.") from None
+                if isinstance(question, OffTopic):
+                    question = self.off_topic_warning(job, question)
                 if question:
                     await self.status(job, question)
                     self.store.finish(job_id, False)
@@ -508,23 +559,33 @@ class Bot:
                 if answer is None:
                     raise Unavailable("Не удалось подготовить ответ.")
                 answer = answer.model_copy(update={
-                    "format": solution_format(answer, input_data["text"], bool(images)),
+                    "format": solution_format(answer, input_data.get("format_request", input_data["text"]), bool(images)),
                 })
-                stored_result = json.dumps({
-                    "policy": VERSION, "grade": lesson.grade, "answer": answer.model_dump(),
-                }, ensure_ascii=False)
+                api_photo = None
+                if answer.format == "png":
+                    image_budget = deadline - time.time() - DELIVERY_RESERVE_SECONDS - RENDER_RESERVE_SECONDS
+                    if image_budget > 0:
+                        try:
+                            async with asyncio.timeout(image_budget):
+                                api_photo = base64.b64encode(await self.solver.generate_photo(answer, job_id)).decode()
+                        except (RelayUnavailable, TimeoutError) as error:
+                            LOG.warning("Фото Relay.fast недоступно: %s", type(error).__name__)
+                stored_result = {
+                    "policy": VERSION, "grade": lesson.grade, "answer": answer.model_dump(), "photo": api_photo,
+                }
                 self.store.run("UPDATE jobs SET state='ready',output=?,input=NULL WHERE id=?",
-                               (stored_result, job_id))
+                               (json.dumps(stored_result, ensure_ascii=False), job_id))
             else:
                 stored_result = json.loads(job["output"])
                 if stored_result.get("policy") != VERSION or stored_result.get("grade") != self.config.groups[chat]:
                     raise Unavailable("Учебные настройки изменились. Отправьте условие повторно.")
                 answer = Answer.model_validate(stored_result["answer"])
-            files = None
+            stored_photo = stored_result.get("photo")
+            files = [base64.b64decode(stored_photo)] if stored_photo else None
             plain = readable(answer.plain())
             if answer.title == "Ответ" and len(answer.sections) == 1 and not answer.sections[0].heading:
                 plain = readable(answer.sections[0].text)
-            if answer.format == "png":
+            if answer.format == "png" and files is None:
                 try:
                     remaining = deadline - time.time() - DELIVERY_RESERVE_SECONDS
                     if remaining <= 0:
@@ -565,7 +626,7 @@ class Bot:
             self.store.finish(job_id, False)
             if not job["progress"]:
                 try:
-                    await self.status(job, BAN)
+                    await self.status(job, self.ban_message(job["user"]))
                 except (Rejected, UnknownDelivery):
                     pass
         except RelayUnavailable as error:
@@ -645,13 +706,16 @@ class Bot:
                 if not self.authorize(job, missing):
                     raise UnknownDelivery("partial")
             part = parts[index]
+            if pngs:
+                extension, mime = ("jpg", "image/jpeg") if part.startswith(b"\xff\xd8\xff") else ("png", "image/png")
+                photo = (f"solution-{index + 1}.{extension}", part, mime)
             self.store.run("UPDATE jobs SET state='delivery' WHERE id=?", (job["id"],))
             if index == 0:
                 try:
                     if pngs:
                         await self.telegram.call("editMessageMedia", {
                             **edit, "media": json.dumps({"type": "photo", "media": "attach://page"}),
-                        }, {"page": ("solution-1.png", part, "image/png")})
+                        }, {"page": photo})
                     else:
                         await self.telegram.call("editMessageText", edit | {"text": html_reply(part), "parse_mode": "HTML"})
                 except Rejected:
@@ -660,7 +724,7 @@ class Bot:
                 if pngs:
                     data = {k: json.dumps(v) if isinstance(v, dict) else str(v) for k, v in reply.items()}
                     await self.telegram.call("sendPhoto", data, {
-                        "photo": (f"solution-{index + 1}.png", part, "image/png"),
+                        "photo": photo,
                     })
                 else:
                     await self.telegram.call("sendMessage", reply | {"text": html_reply(part), "parse_mode": "HTML"})

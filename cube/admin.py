@@ -15,7 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import telegram_id
-from .routes import ROUTES
+from .routes import ROUTES, SOL
 from .school import REGISTRY
 from .solver import Answer, SUBJECTS
 
@@ -302,7 +302,7 @@ def build_admin(config, store, client, vault):
     @router.get("/admin/api/relay-models")
     async def relay_models(request: Request):
         auth(request)
-        return {"vision_model": config.get("RELAY_VISION_MODEL", "gemini-4-hydrogen"),
+        return {"vision_model": SOL,
                 "models": await relay_catalog()}
 
     @router.put("/admin/api/models")

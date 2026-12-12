@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).with_name("subject_prompts")
 REGISTRY = json.loads((ROOT / "registry.json").read_text())
 COMMON = (ROOT / "common.txt").read_text()
-VERSION = "school-1"
+VERSION = "school-2"
 ALIASES = sorted(
     ((alias.casefold().split(), subject) for subject, item in REGISTRY.items() for alias in item["aliases"]),
     key=lambda row: (len(row[0]), sum(map(len, row[0]))), reverse=True,
@@ -68,6 +68,10 @@ class Lesson:
         return json.dumps([VERSION, self.grade, self.subject, hashlib.sha256(source.encode()).hexdigest()])
 
 
+class OffTopic(str):
+    pass
+
+
 def outside(username):
     return ("✦ Cube LLM\n\nЭтот вопрос не относится к школьной программе. Мы помогаем с учебными "
             "заданиями по предметам 7–11 классов. Отправьте учебный вопрос или фотографию задания, "
@@ -93,5 +97,5 @@ def local_response(text, username, overrides):
         return ("✦ Cube LLM\n\nМы создали автоматизированный учебный сервис, который использует "
                 "нейросети для разбора заданий, формул и фотографий.")
     if query in {"сыграем в казино", "расскажи анекдот", "поиграй со мной", "tell me a joke"}:
-        return outside(username)
+        return OffTopic(outside(username))
     return None

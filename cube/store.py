@@ -64,6 +64,14 @@ class Store:
                 channel INTEGER, user INTEGER, date INTEGER, update_id INTEGER PRIMARY KEY,
                 reason TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS topic_warnings (
+                job TEXT PRIMARY KEY, user INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS topic_warnings_user ON topic_warnings(user);
+            CREATE TABLE IF NOT EXISTS topic_ban_targets (
+                user INTEGER NOT NULL, chat INTEGER NOT NULL, retry_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY(user,chat)
+            );
             CREATE TABLE IF NOT EXISTS welcomes (
                 chat INTEGER, user INTEGER, date INTEGER, present INTEGER, source TEXT,
                 PRIMARY KEY(chat,user)
