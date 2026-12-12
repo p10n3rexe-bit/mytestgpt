@@ -157,20 +157,19 @@ def test_membership_status():
         subscribed({"status": "unknown"})
 
 
-def test_quota_two_groups_and_delivery(tmp_path):
+def test_subscriber_limit_is_shared_across_groups(tmp_path):
     service = bot(tmp_path)
-    service.telegram.left.add(-900)
-    asyncio.run(run_one(service, message(photo=True)))
-    calls = service.telegram.calls
-    waiting_index = next(i for i, (method, data) in enumerate(calls)
-                         if method == "sendMessage" and data["text"] == WAITING)
-    assert calls[waiting_index][1]["message_thread_id"] == 12
-    assert next(i for i, (method, _) in enumerate(calls) if method == "download") > waiting_index
-    assert any(method == "editMessageMedia" for method, _ in calls)
-    asyncio.run(run_one(service, message(number=2, chat=-1002, photo=True), 2))
-    assert service.solver.calls == 1
-    assert len([1 for method, _ in service.telegram.calls if method == "download"]) == 1
-    assert Store(tmp_path).rows("SELECT state FROM quota") == [{"state": "used"}]
+
+    async def scenario():
+        for number in range(1, 7):
+            chat = -1001 if number % 2 else -1002
+            await run_one(service, message(number=number, chat=chat, photo=True), number)
+
+    asyncio.run(scenario())
+    assert service.solver.calls == 5
+    assert sum(method == "download" for method, _ in service.telegram.calls) == 5
+    assert service.store.rows("SELECT used FROM daily_requests") == [{"used": 1}] * 5
+    assert "Суточный лимит" in service.telegram.calls[-1][1]["text"]
 
 
 def test_album_photo_and_duplicate_update(tmp_path):
@@ -224,7 +223,6 @@ def test_png_replaces_waiting_and_delivers_remaining(tmp_path):
 
 def test_uncertain_edit_preserves_reservation(tmp_path):
     service = bot(tmp_path)
-    service.telegram.left.add(-900)
     service.telegram.unknown_edit = True
 
     async def scenario():
@@ -238,7 +236,7 @@ def test_uncertain_edit_preserves_reservation(tmp_path):
         await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(scenario())
-    assert service.store.rows("SELECT state FROM quota") == [{"state": "reserved"}]
+    assert service.store.rows("SELECT used FROM daily_requests") == [{"used": 0}]
     assert sum(method == "sendMessage" for method, _ in service.telegram.calls) == 1
 
 
@@ -255,7 +253,7 @@ def test_callback_is_bound_and_does_not_solve(tmp_path):
     query["from"]["id"] = 50
     asyncio.run(service.callback(query))
     assert not service.store.rows("SELECT id FROM callbacks")
-    assert service.solver.calls == 1
+    assert service.solver.calls == 0
 
 
 def test_concurrent_budget_and_quota(tmp_path):
@@ -587,7 +585,6 @@ def test_admin_import_spending_and_transcript_review(tmp_path):
 
 def test_delivery_continues_after_confirmed_part_without_duplicate(tmp_path, monkeypatch):
     service = bot(tmp_path, "png")
-    service.telegram.left.add(-900)
     saved = service.store.record_delivery
 
     def stop_after_confirmation(job, progress, final, cleanup):
@@ -602,14 +599,14 @@ def test_delivery_continues_after_confirmed_part_without_duplicate(tmp_path, mon
     monkeypatch.setattr(service.store, "record_delivery", saved)
     row, = service.store.rows("SELECT * FROM jobs")
     assert row["progress"] == 1 and row["state"] == "ready"
-    assert service.store.rows("SELECT state FROM quota") == [{"state": "reserved"}]
+    assert service.store.rows("SELECT used FROM daily_requests") == [{"used": 0}]
 
     asyncio.run(service.process(row))
     assert service.solver.calls == 1
     assert sum(method == "editMessageMedia" for method, _ in service.telegram.calls) == 1
     assert sum(method == "sendPhoto" for method, _ in service.telegram.calls) == 1
     assert service.store.rows("SELECT progress,state FROM jobs") == [{"progress": 2, "state": "done"}]
-    assert service.store.rows("SELECT state FROM quota") == [{"state": "used"}]
+    assert service.store.rows("SELECT used FROM daily_requests") == [{"used": 1}]
     assert not service.store.rows("SELECT * FROM delivery_checkpoint")
 
 
@@ -689,7 +686,7 @@ def test_welcome_deduplication_and_html(tmp_path):
     assert [method for method, _ in service.telegram.calls] == ["sendMessage", "sendMessage"]
     first = service.telegram.calls[0][1]
     assert '&lt;Маша&gt;' in first["text"] and "tg://user?id=50" in first["text"]
-    assert len(first["reply_markup"]["inline_keyboard"]) == 2
+    assert first["reply_markup"]["inline_keyboard"][-1][0]["text"] == "Проверить подписку"
 
 
 def test_welcome_channel_rights_diagnostic(tmp_path):
@@ -701,7 +698,6 @@ def test_welcome_channel_rights_diagnostic(tmp_path):
 
 def test_identity_and_command_without_work_do_not_enqueue_or_charge(tmp_path):
     service = bot(tmp_path)
-    service.telegram.left.add(-900)
 
     async def scenario():
         for seq, request in enumerate(("кто ты", "ФИЗИКА", "расскажи анекдот"), 1):
@@ -1411,14 +1407,13 @@ def test_referral_attribution_and_shared_request_limits(tmp_path):
     assert store.referral_start(200, "other", "ignored") == "new"
     assert store.referral_start(100, "owner", "ignored") == "owner"
     assert store.referral_counts(100) == (0, 1)
-    assert store.reserve_request(200, "day", "guest", False, False)
-    store.finish("guest", True)
+    assert not store.reserve_request(200, "day", "guest", False, False)
     assert not store.reserve_request(200, "day", "other-group", False, False)
     assert store.referral_counts(100) == (0, 1)
     assert store.reserve_request(200, "day", "member", False, True)
     store.finish("member", True)
     assert store.referral_counts(100) == (1, 0)
-    for index in range(17):
+    for index in range(7):
         assert store.reserve_request(100, "day", f"group-{index}", False, True)
     assert not store.reserve_request(100, "day", "extra", False, True)
     assert not store.reserve_request(100, "next", "locked", True, True)
@@ -1432,9 +1427,9 @@ def test_referral_unlock_private_cap_and_weighted_balance(tmp_path):
     for index in range(40):
         assert store.reserve_request(100, "day", f"direct-{index}", True, True)
     assert not store.reserve_request(100, "day", "direct-40", True, True)
-    for index in range(15):
+    for index in range(5):
         assert store.reserve_request(100, "day", f"group-{index}", False, True)
-    assert not store.reserve_request(100, "day", "group-15", False, True)
+    assert not store.reserve_request(100, "day", "group-5", False, True)
     store.finish("direct-0", False)
     assert store.reserve_request(100, "day", "retry", True, True)
 
@@ -1506,15 +1501,17 @@ def test_long_literature_answer_skips_image_api(tmp_path, monkeypatch):
     assert service.store.rows("SELECT state FROM jobs") == [{"state": "done"}]
 
 
-def test_subscription_prompt_after_first_answer_and_both_channels_required(tmp_path):
+def test_subscription_prompt_blocks_first_answer_until_both_channels_joined(tmp_path):
     service = bot(tmp_path)
     service.telegram.left.update({-900, -907})
 
     async def scenario():
         await run_one(service, message())
         prompt = [data for method, data in service.telegram.calls
-                  if method == "sendMessage" and "Первый ответ готов" in data["text"]]
+                  if method == "sendMessage" and "Чтобы получить ответ" in data["text"]]
         assert len(prompt) == 1
+        assert service.solver.calls == 0
+        assert not service.store.rows("SELECT * FROM daily_requests")
         keyboard = prompt[0]["reply_markup"]["inline_keyboard"]
         assert {row[0]["text"] for row in keyboard} == {
             "Основной канал", "Канал 7 класса", "Проверить подписку",
