@@ -32,6 +32,11 @@ TEMPORARY = "Не удалось проверить подписки. Повто
 LOG = logging.getLogger("cube.bot")
 
 
+REPLY_WINDOW_SECONDS = 60
+DELIVERY_RESERVE_SECONDS = 3
+RENDER_RESERVE_SECONDS = 7
+
+
 def solution_format(answer, request, has_images):
     if re.search(r"(?i)\b(?:ответь|реши|пришли|отправь)\s+(?:только\s+)?текстом\b|\bбез\s+(?:картинки|фото)\b", request):
         return "text"
@@ -423,8 +428,31 @@ class Bot:
                     self.store.finish(job["id"], False)
 
     async def process(self, job):
+        remaining = max(0, job["created"] + REPLY_WINDOW_SECONDS - time.time())
+        try:
+            async with asyncio.timeout(remaining):
+                await self.process_job(job)
+        except TimeoutError:
+            saved, = self.store.rows("SELECT state,waiting,progress FROM jobs WHERE id=?", (job["id"],))
+            if saved["state"] in {"done", "failed"}:
+                return
+            if saved["state"] in {"waiting", "delivery"} or saved["progress"]:
+                self.store.run("UPDATE jobs SET state='uncertain',input=NULL WHERE id=?", (job["id"],))
+                return
+            self.store.finish(job["id"], False)
+            if saved["waiting"]:
+                try:
+                    async with asyncio.timeout(DELIVERY_RESERVE_SECONDS):
+                        await self.telegram.call("deleteMessage", {
+                            "chat_id": job["chat"], "message_id": saved["waiting"],
+                        })
+                except (Rejected, UnknownDelivery, TimeoutError):
+                    pass
+
+    async def process_job(self, job):
         job_id = job["id"]
         chat = job["chat"]
+        deadline = job["created"] + REPLY_WINDOW_SECONDS
         if chat not in self.config.groups:
             if job["progress"]:
                 raise UnknownDelivery("partial")
@@ -434,10 +462,8 @@ class Bot:
             if banned(self.store, job["user"]):
                 raise Banned(BAN)
             if job["state"] in {"queued", "resume"}:
-                if time.time() - job["created"] > 600:
-                    await self.status(job, "Время ожидания истекло. Повторите обращение.")
-                    self.store.finish(job_id, False)
-                    return
+                if time.time() >= deadline - DELIVERY_RESERVE_SECONDS:
+                    raise RelayUnavailable("Истёк лимит времени задания в очереди.")
                 if not job["waiting"]:
                     if not self.store.run(
                         "UPDATE jobs SET state='waiting' WHERE id=? AND state='queued'", (job_id,)
@@ -467,7 +493,14 @@ class Bot:
                     if not self.authorize(job, channels):
                         raise QuotaReached(channels)
 
-                answer, question = await self.solver.solve(job_id, input_data["text"], images, lesson, before_model)
+                remaining = deadline - time.time() - DELIVERY_RESERVE_SECONDS - RENDER_RESERVE_SECONDS
+                if remaining <= 0:
+                    raise RelayUnavailable("Не осталось времени на обработку задания.")
+                try:
+                    async with asyncio.timeout(remaining):
+                        answer, question = await self.solver.solve(job_id, input_data["text"], images, lesson, before_model)
+                except TimeoutError:
+                    raise RelayUnavailable("Истёк общий лимит ожидания Relay.fast.") from None
                 if question:
                     await self.status(job, question)
                     self.store.finish(job_id, False)
@@ -493,7 +526,11 @@ class Bot:
                 plain = readable(answer.sections[0].text)
             if answer.format == "png":
                 try:
-                    files = await self.renderer.render(answer)
+                    remaining = deadline - time.time() - DELIVERY_RESERVE_SECONDS
+                    if remaining <= 0:
+                        raise TimeoutError
+                    async with asyncio.timeout(min(RENDER_RESERVE_SECONDS, remaining)):
+                        files = await self.renderer.render(answer)
                 except Exception as error:
                     LOG.warning("PNG недоступен: %s", type(error).__name__)
                     files = None

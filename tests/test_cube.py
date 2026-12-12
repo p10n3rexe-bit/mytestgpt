@@ -819,14 +819,14 @@ def test_subject_template_reaches_first_call_and_server_grade_overrides_request(
     async def scenario():
         async with httpx.AsyncClient() as client:
             solver = Solver(config(), Store(tmp_path), client)
-            solver.relay_request = AsyncMock(side_effect=[analyses, answer(), analyses, answer()])
+            solver.relay_request = AsyncMock(side_effect=[analyses, analyses])
             solver.verify = AsyncMock()
             for grade in (7, 11):
                 lesson = Lesson(grade, "physics", {}, "CubeBot")
                 result, question = await solver.solve(f"grade-{grade}", "Объясни, как для класса 11", [], lesson)
                 assert question is None and result.grade == grade and result.subject == "physics"
             prompts = [call.args[0] for call in solver.relay_request.await_args_list]
-            assert "Класс: 7" in prompts[0] and "Класс: 11" in prompts[2]
+            assert "Класс: 7" in prompts[0] and "Класс: 11" in prompts[1]
             assert prompts[0] != prompts[1]
 
     asyncio.run(scenario())
@@ -1329,3 +1329,42 @@ def test_page_splitting_preserves_display_formula():
     fragments = list(solution_fragments(text))
     assert "".join(fragments) == text
     assert sum(formula in fragment for fragment in fragments) == 1
+
+
+def test_photo_combines_analysis_and_solution_in_one_call(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from cube.school import Lesson
+    from cube.solver import Analysis
+
+    analysis = Analysis(scope_status="in_scope", scope_reason_code="school_task", subject_id="chemistry",
+                        answer=answer(), tasks=[
+        Task(subject="chemistry", difficulty=4, extracted_condition="Масса кристаллов", visual_required=False),
+    ])
+
+    async def scenario():
+        solver = Solver(config(), Store(tmp_path), None)
+        solver.relay_request = AsyncMock(return_value=analysis)
+        solver.verify = AsyncMock()
+        result, question = await solver.solve(
+            "photo", "Реши", [b"\xff\xd8\xffmock"], Lesson(10, None, {}, "CubeBot"),
+        )
+        assert question is None and result.grade == 10
+        solver.relay_request.assert_awaited_once()
+        solver.verify.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_overdue_queue_does_not_dispatch_model(tmp_path):
+    service = bot(tmp_path)
+
+    async def scenario():
+        await service.handle({"update_id": 41, "message": message(photo=True)})
+        service.store.run("UPDATE jobs SET created=created-61")
+        row, = service.store.rows("SELECT * FROM jobs")
+        await service.process(row)
+
+    asyncio.run(scenario())
+    assert service.solver.calls == 0
+    assert service.store.rows("SELECT state FROM jobs") == [{"state": "failed"}]
