@@ -1126,3 +1126,65 @@ def test_readable_math_and_html_delivery(tmp_path, monkeypatch):
     edit, = [data for method, data in service.telegram.calls if method == "editMessageText"]
     assert edit["parse_mode"] == "HTML"
     assert "CuCl₂, 1 &lt; 2" in edit["text"] and "<b>Ответ:" in edit["text"]
+
+
+def test_relay_rate_limit_survives_solver_restart_and_skips_primary(tmp_path, monkeypatch):
+    cfg = config()
+    cfg.env["RELAY_API_KEY"] = "mock-relay"
+    now = [1_800_000_000]
+    monkeypatch.setattr("cube.solver.time.time", lambda: now[0])
+    calls = []
+
+    def provider(request):
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "primary":
+            return httpx.Response(429, headers={"Retry-After": "30"})
+        return httpx.Response(200, json={"choices": [{
+            "message": {"content": answer().model_dump_json()}, "finish_reason": "stop",
+        }]})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            for job in ("one", "two", "three"):
+                solver = Solver(cfg, Store(tmp_path), client)
+                assert await solver.relay_request("system", "question", Answer,
+                                                  models=("primary", "reserve"), job=job) == answer()
+                now[0] += 15
+
+    asyncio.run(scenario())
+    assert calls == ["primary", "reserve", "reserve", "primary", "reserve"]
+    assert Store(tmp_path).rows("SELECT state,micros FROM spending WHERE id='one'") == [
+        {"state": "rejected", "micros": 0},
+    ]
+
+
+@pytest.mark.parametrize("failure,expected", [("gateway", "pending"), ("read", "pending"), ("refusal", "estimated")])
+def test_relay_uncertain_or_refused_request_does_not_dispatch_reserve(tmp_path, failure, expected):
+    from cube.solver import RelayUnavailable
+
+    cfg = config()
+    cfg.env["RELAY_API_KEY"] = "mock-relay"
+    store = Store(tmp_path)
+    calls = []
+
+    def provider(request):
+        calls.append(json.loads(request.content)["model"])
+        if failure == "gateway":
+            return httpx.Response(504)
+        if failure == "read":
+            raise httpx.ReadTimeout("mock")
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "content_filter", "message": {"content": None},
+        }]})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            with pytest.raises(RelayUnavailable):
+                await Solver(cfg, store, client).relay_request(
+                    "system", "question", Answer, models=("primary", "reserve"), job="test",
+                )
+
+    asyncio.run(scenario())
+    assert calls == ["primary"]
+    assert store.rows("SELECT state,micros FROM spending") == [{"state": expected, "micros": 100000}]

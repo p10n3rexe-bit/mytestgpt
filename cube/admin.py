@@ -252,6 +252,11 @@ def build_admin(config, store, client, vault):
             ),
             "quota": store.rows("SELECT day,state,COUNT(*) AS count FROM quota GROUP BY day,state ORDER BY day DESC LIMIT 20"),
             "relay_routes": ROUTES,
+            "relay_cooldowns": store.rows(
+                "SELECT substr(key,16) AS model, CAST(value AS REAL) AS retry_at "
+                "FROM kv WHERE key LIKE 'relay_cooldown:%' AND CAST(value AS REAL)>? ORDER BY retry_at",
+                (time.time(),),
+            ),
             "spending": store.rows("SELECT period,state,SUM(micros) AS micros FROM spending GROUP BY period,state"),
             "keys": store.rows("SELECT fingerprint,account,label,enabled FROM pool"),
             "spending_review": store.rows(

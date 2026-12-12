@@ -4,10 +4,12 @@ import hashlib
 import json
 import logging
 import re
+import time
 import unicodedata
 from contextvars import ContextVar
 from datetime import datetime
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from fractions import Fraction
 from operator import add, mul, sub, truediv
 from typing import Literal
@@ -132,6 +134,18 @@ class RelayUnavailable(Unavailable):
     pass
 
 
+class UncertainRelay(RelayUnavailable):
+    """The provider may have processed the call."""
+
+
+class ConnectionUnavailable(RelayUnavailable):
+    """The connection did not reach the provider."""
+
+
+class RefusedByRelay(RelayUnavailable):
+    """The provider refused the content."""
+
+
 class InvalidAnswer(RelayUnavailable):
     pass
 
@@ -140,6 +154,19 @@ class ProviderError(RelayUnavailable):
     def __init__(self, status, delay):
         self.status = status
         self.delay = delay
+
+
+def retry_delay(value, now):
+    if not value:
+        return 60
+    try:
+        try:
+            delay = int(value)
+        except ValueError:
+            delay = parsedate_to_datetime(value).timestamp() - now
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 60
+    return min(86400, max(1, delay))
 
 
 def identity(text, images):
@@ -242,12 +269,10 @@ class Solver:
                 timeout=60,
             )
             if response.status_code >= 400:
-                try:
-                    delay = max(1, int(response.headers.get("Retry-After", "60")))
-                except ValueError:
-                    delay = 60
-                raise ProviderError(response.status_code, delay)
+                raise ProviderError(response.status_code, retry_delay(response.headers.get("Retry-After"), time.time()))
             choice = response.json()["choices"][0]
+            if choice.get("finish_reason") == "content_filter" or choice["message"].get("refusal"):
+                raise RefusedByRelay("Relay.fast отклонил запрос.")
             if choice.get("finish_reason") not in {"stop", "end_turn", None}:
                 raise ValueError("Неполный ответ")
             raw = choice["message"]["content"]
@@ -266,8 +291,10 @@ class Solver:
                     if not raw[start + end:].strip():
                         return schema.model_validate(obj)
                 raise
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            raise ConnectionUnavailable("Не удалось установить соединение с Relay.fast.") from None
         except httpx.HTTPError:
-            raise RelayUnavailable("Сервис решения временно недоступен.") from None
+            raise UncertainRelay("Результат запроса Relay.fast неизвестен.") from None
         except (KeyError, TypeError, IndexError, AttributeError, ValueError):
             raise InvalidAnswer("Не удалось получить полный проверяемый ответ.") from None
 
@@ -312,6 +339,9 @@ class Solver:
         registry = {row["id"]: row for row in self.store.kv("models", [])}
         error = RelayUnavailable("Маршрут Relay.fast недоступен.")
         for index, model in enumerate(models):
+            cooldown_key = f"relay_cooldown:{model}"
+            if self.store.kv(cooldown_key, 0) > time.time():
+                continue
             if index and gate:
                 await gate()
             profile = registry.get(model, {})
@@ -333,9 +363,20 @@ class Solver:
             except RelayUnavailable as failure:
                 error = failure
                 LOG.warning("Relay.fast: %s %s", model, getattr(failure, "status", type(failure).__name__))
-                if operation and isinstance(failure, ProviderError) and failure.status in {400, 401, 403, 404, 429}:
-                    self.store.run("UPDATE spending SET state='rejected',micros=0 WHERE id=?", (operation,))
-                if isinstance(failure, ProviderError) and failure.status in {401, 403}:
+                if isinstance(failure, ProviderError):
+                    if failure.status == 429:
+                        self.store.run("INSERT OR REPLACE INTO kv VALUES (?,?)",
+                                       (cooldown_key, json.dumps(time.time() + failure.delay)))
+                    if failure.status not in {400, 401, 403, 404, 422, 429}:
+                        raise UncertainRelay("Результат запроса Relay.fast неизвестен.") from failure
+                if operation:
+                    if isinstance(failure, (ProviderError, ConnectionUnavailable)):
+                        self.store.run("UPDATE spending SET state='rejected',micros=0 WHERE id=?", (operation,))
+                    if isinstance(failure, (InvalidAnswer, RefusedByRelay)):
+                        self.store.run("UPDATE spending SET state='estimated' WHERE id=?", (operation,))
+                if isinstance(failure, (UncertainRelay, RefusedByRelay)) or (
+                    isinstance(failure, ProviderError) and failure.status in {401, 403}
+                ):
                     break
             else:
                 if operation:
@@ -470,6 +511,8 @@ class Solver:
                 "При любом сомнении пропусти индекс. Похожие темы сами по себе не подходят.",
                 data, Equivalence, 300,
             )
+        except (UncertainRelay, RefusedByRelay):
+            raise
         except RelayUnavailable:
             return None
         if len(result.matches) != 1 or not 0 <= result.matches[0] < len(candidates):
@@ -538,6 +581,8 @@ class Solver:
                         any(task.visual_required for task in analysis.tasks)) else []),
                 Check, 700,
             )
+        except RefusedByRelay:
+            raise
         except RelayUnavailable:
             return
         if not check.accepted:
