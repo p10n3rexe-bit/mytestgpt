@@ -1223,3 +1223,33 @@ def test_relay_diagnostics_redact_unknown_error_code():
 
     assert safe_provider_code(httpx.Response(403, json={"error": {"code": "model_access_denied"}})) == "model_access_denied"
     assert safe_provider_code(httpx.Response(403, json={"error": {"code": "private-token", "message": "secret"}})) is None
+
+
+def test_relay_source_specific_403_tries_reserve_but_other_403_stops(tmp_path):
+    cfg = config()
+    cfg.env["RELAY_API_KEY"] = "mock-relay"
+    seen = []
+
+    def provider(request):
+        model = json.loads(request.content)["model"]
+        seen.append(model)
+        if model == "reserve":
+            return httpx.Response(200, json={"choices": [{
+                "message": {"content": answer().model_dump_json()}, "finish_reason": "stop",
+            }]})
+        code = "model_not_on_source" if model == "primary" else "permission_denied"
+        return httpx.Response(403, json={"error": {"code": code}})
+
+    async def scenario():
+        from cube.solver import ProviderError
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            solver = Solver(cfg, Store(tmp_path), client)
+            assert await solver.relay_request("system", "question", Answer,
+                                              models=("primary", "reserve"), job="one") == answer()
+            with pytest.raises(ProviderError):
+                await solver.relay_request("system", "question", Answer,
+                                           models=("blocked", "reserve"), job="two")
+
+    asyncio.run(scenario())
+    assert seen == ["primary", "reserve", "blocked"]

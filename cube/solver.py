@@ -163,7 +163,8 @@ def safe_provider_code(response):
     except (ValueError, AttributeError):
         return None
     known = ("invalid_api_key", "permission_denied", "insufficient_quota", "model_not_found",
-             "model_access_denied", "model_not_allowed", "unsupported_modality", "rate_limit_exceeded")
+             "model_access_denied", "model_not_allowed", "model_not_on_source",
+             "unsupported_modality", "rate_limit_exceeded")
     return code if code in known else None
 
 
@@ -312,7 +313,9 @@ class Solver:
                 raise
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             raise ConnectionUnavailable("Не удалось установить соединение с Relay.fast.") from None
-        except httpx.HTTPError:
+        except httpx.HTTPError as error:
+            reason = type(error).__name__
+            LOG.warning("Relay.fast: %s transport=%s", model, reason)
             raise UncertainRelay("Результат запроса Relay.fast неизвестен.") from None
         except (KeyError, TypeError, IndexError, AttributeError, ValueError):
             raise InvalidAnswer("Не удалось получить полный проверяемый ответ.") from None
@@ -395,7 +398,9 @@ class Solver:
                     if isinstance(failure, (InvalidAnswer, RefusedByRelay)):
                         self.store.run("UPDATE spending SET state='estimated' WHERE id=?", (operation,))
                 if isinstance(failure, (UncertainRelay, RefusedByRelay)) or (
-                    isinstance(failure, ProviderError) and failure.status in {401, 403}
+                    isinstance(failure, ProviderError) and (
+                        failure.status == 401 or failure.status == 403 and failure.code != "model_not_on_source"
+                    )
                 ):
                     break
             else:
