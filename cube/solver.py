@@ -296,27 +296,48 @@ class Solver:
                 raise ProviderError(response.status_code,
                                     retry_delay(response.headers.get("Retry-After"), time.time()),
                                     safe_provider_code(response))
-            choice = response.json()["choices"][0]
-            if choice.get("finish_reason") == "content_filter" or choice["message"].get("refusal"):
-                raise RefusedByRelay("Relay.fast отклонил запрос.")
-            if choice.get("finish_reason") not in {"stop", "end_turn", None}:
-                raise ValueError("Неполный ответ")
-            raw = choice["message"]["content"]
-            if isinstance(raw, list):
-                raw = "".join(part.get("text", "") for part in raw if part.get("type") == "text")
-            raw = raw.strip()
-            if raw.startswith("```json") and raw.endswith("```"):
-                raw = raw[7:-3].strip()
             try:
-                return schema.model_validate_json(raw)
+                choice = response.json()["choices"][0]
+                message = choice["message"]
+                finish = choice.get("finish_reason")
+                if not isinstance(message, dict):
+                    raise TypeError
+            except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+                raise InvalidAnswer("invalid_envelope") from None
+            if finish == "content_filter" or message.get("refusal"):
+                raise RefusedByRelay("Relay.fast отклонил запрос.")
+            if finish not in ("stop", "end_turn", "stop_sequence", None):
+                reason = "truncated" if finish in ("length", "max_tokens", "model_context_window_exceeded") else "unexpected_stop"
+                raise InvalidAnswer(reason)
+            raw = message.get("content")
+            if isinstance(raw, list):
+                raw = "".join(part["text"] for part in raw if isinstance(part, dict)
+                              and part.get("type") == "text" and isinstance(part.get("text"), str))
+            if isinstance(message.get("parsed"), dict):
+                candidate = message["parsed"]
+            elif isinstance(raw, dict):
+                candidate = raw
+            elif isinstance(raw, str) and raw.strip():
+                raw = raw.strip()
+                blocks = re.findall(r"(?ims)^[ \t]*```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*$", raw)
+                if len(blocks) == 1 and raw.count("```") == 2:
+                    raw = blocks[0].strip()
+                try:
+                    candidate = json.loads(raw)
+                except ValueError:
+                    start = raw.find("{")
+                    try:
+                        candidate, end = json.JSONDecoder().raw_decode(raw[start:]) if start > 0 else (None, 0)
+                    except ValueError:
+                        raise InvalidAnswer("invalid_json") from None
+                    if candidate is None or raw[start + end:].strip():
+                        raise InvalidAnswer("invalid_json") from None
+            else:
+                raise InvalidAnswer("empty_content")
+            try:
+                return schema.model_validate(candidate)
             except ValueError:
-                # Accept a JSON object preceded by non-JSON commentary and followed by whitespace.
-                start = raw.find("{")
-                if start > 0:
-                    obj, end = json.JSONDecoder().raw_decode(raw[start:])
-                    if not raw[start + end:].strip():
-                        return schema.model_validate(obj)
-                raise
+                raise InvalidAnswer("schema_mismatch") from None
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
             raise ConnectionUnavailable("Не удалось установить соединение с Relay.fast.") from None
         except httpx.HTTPError as error:
@@ -324,8 +345,6 @@ class Solver:
             LOG.warning("Relay.fast: %s transport=%s elapsed=%.1fs read_timeout=%ss",
                         model, reason, time.monotonic() - started, read_timeout)
             raise UncertainRelay("Результат запроса Relay.fast неизвестен.") from None
-        except (KeyError, TypeError, IndexError, AttributeError, ValueError):
-            raise InvalidAnswer("Не удалось получить полный проверяемый ответ.") from None
 
     async def analysis(self, text, images, lesson=None):
         instructions = ""
@@ -392,7 +411,8 @@ class Solver:
             except RelayUnavailable as failure:
                 error = failure
                 LOG.warning("Relay.fast: %s %s %s", model,
-                            getattr(failure, "status", type(failure).__name__), getattr(failure, "code", None) or "")
+                            getattr(failure, "status", type(failure).__name__),
+                            str(failure) if isinstance(failure, InvalidAnswer) else getattr(failure, "code", None) or "")
                 if isinstance(failure, ProviderError):
                     if failure.status == 429:
                         self.store.run("INSERT OR REPLACE INTO kv VALUES (?,?)",

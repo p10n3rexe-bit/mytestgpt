@@ -1271,3 +1271,29 @@ def test_relay_read_timeout_is_configurable_and_connect_stays_bounded(tmp_path):
             assert await solver.request("https://relay.fast/v1", "test", "model", "system", "question", Answer) == answer()
 
     asyncio.run(scenario())
+
+
+def test_relay_claude_fences_and_truncation(tmp_path):
+    from cube.solver import InvalidAnswer
+
+    marker = chr(96) * 3
+
+    def provider(request):
+        payload = json.loads(request.content)
+        model = payload["model"]
+        raw = f"Готово.\n{marker}JSON\n{answer().model_dump_json()}\n{marker}\n"
+        finish = "max_tokens" if model == "truncated" else "stop_sequence"
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": finish,
+            "message": {"content": [{"type": "text", "text": raw}]},
+        }]})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            solver = Solver(config(), Store(tmp_path), client)
+            args = ("https://relay.fast/v1", "test")
+            assert await solver.request(*args, "claude-sonnet-5-5", "system", "question", Answer) == answer()
+            with pytest.raises(InvalidAnswer, match="truncated"):
+                await solver.request(*args, "truncated", "system", "question", Answer)
+
+    asyncio.run(scenario())
