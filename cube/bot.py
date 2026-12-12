@@ -36,12 +36,8 @@ TEMPORARY = "Не удалось проверить подписки. Повто
 LOG = logging.getLogger("cube.bot")
 
 
-REPLY_WINDOW_SECONDS = 60
-PHOTO_REPLY_WINDOW_SECONDS = 120
-TIMEOUT_NOTICE = "Не успел подготовить ответ. Отправьте запрос ещё раз."
 RELAY_NOTICE = "Сервис решения временно недоступен. Попробуйте чуть позже."
-DELIVERY_RESERVE_SECONDS = 3
-RENDER_RESERVE_SECONDS = 7
+FAILURE_NOTICE_TIMEOUT_SECONDS = 3
 
 
 def requested_photo(request):
@@ -542,37 +538,15 @@ class Bot:
                 else:
                     self.store.finish(job["id"], False)
 
-    async def process(self, job):
-        payload = json.loads(job["input"]) if job["state"] in {"queued", "resume"} else None
-        if payload is not None:
-            request = payload.get("format_request", payload["text"])
-            photo = requested_photo(request) or bool(payload["photos"] and not requested_text(request))
-        else:
-            photo = json.loads(job["output"])["answer"]["format"] == "png"
-        started = job["created"]
-        deadline = started + (PHOTO_REPLY_WINDOW_SECONDS if photo else REPLY_WINDOW_SECONDS)
-        try:
-            async with asyncio.timeout(max(0, deadline - time.time())) as window:
-                await self.process_job(job, deadline, window)
-        except TimeoutError:
-            saved, = self.store.rows("SELECT state,waiting,progress FROM jobs WHERE id=?", (job["id"],))
-            if saved["state"] in {"done", "failed"}:
-                return
-            if saved["state"] in {"waiting", "delivery"} or saved["progress"]:
-                self.store.run("UPDATE jobs SET state='uncertain',input=NULL WHERE id=?", (job["id"],))
-                return
-            LOG.warning("Истёк лимит ответа: state=%s elapsed=%.1fs", saved["state"], time.time() - started)
-            await self.fail_request(job | {"waiting": saved["waiting"]}, TIMEOUT_NOTICE)
-
     async def fail_request(self, job, message):
         self.store.finish(job["id"], False)
         try:
-            async with asyncio.timeout(DELIVERY_RESERVE_SECONDS):
+            async with asyncio.timeout(FAILURE_NOTICE_TIMEOUT_SECONDS):
                 await self.status(job, message)
         except (Rejected, UnknownDelivery, TimeoutError):
             pass
 
-    async def process_job(self, job, deadline, window):
+    async def process(self, job):
         job_id = job["id"]
         chat = job["chat"]
         private = chat == job["user"]
@@ -585,8 +559,6 @@ class Bot:
             if banned(self.store, job["user"]):
                 raise Banned(BAN)
             if job["state"] in {"queued", "resume"}:
-                if time.time() >= deadline - DELIVERY_RESERVE_SECONDS:
-                    raise TimeoutError
                 if not job["waiting"]:
                     if not self.store.run(
                         "UPDATE jobs SET state='waiting' WHERE id=? AND state='queued'", (job_id,)
@@ -616,14 +588,10 @@ class Bot:
                     if not self.authorize(job, channels):
                         raise QuotaReached(channels, private)
 
-                remaining = deadline - time.time() - DELIVERY_RESERVE_SECONDS
-                if remaining <= 0:
-                    raise TimeoutError
-                async with asyncio.timeout(remaining):
-                    if private:
-                        answer, question = await self.solver.solve_private(job_id, input_data["text"], images)
-                    else:
-                        answer, question = await self.solver.solve(job_id, input_data["text"], images, lesson, before_model)
+                if private:
+                    answer, question = await self.solver.solve_private(job_id, input_data["text"], images)
+                else:
+                    answer, question = await self.solver.solve(job_id, input_data["text"], images, lesson, before_model)
                 if isinstance(question, OffTopic):
                     question = self.off_topic_warning(job, question)
                 if question:
@@ -637,17 +605,10 @@ class Bot:
                 })
                 api_photo = None
                 if answer.format == "png":
-                    photo_deadline = job["created"] + PHOTO_REPLY_WINDOW_SECONDS
-                    if photo_deadline > deadline:
-                        window.reschedule(asyncio.get_running_loop().time() + max(0, photo_deadline - time.time()))
-                        deadline = photo_deadline
-                    image_budget = deadline - time.time() - DELIVERY_RESERVE_SECONDS - RENDER_RESERVE_SECONDS
-                    if image_budget > 0:
-                        try:
-                            async with asyncio.timeout(image_budget):
-                                api_photo = base64.b64encode(await self.solver.generate_photo(answer, job_id)).decode()
-                        except (RelayUnavailable, TimeoutError) as error:
-                            LOG.warning("Фото Relay.fast недоступно: %s", type(error).__name__)
+                    try:
+                        api_photo = base64.b64encode(await self.solver.generate_photo(answer, job_id)).decode()
+                    except RelayUnavailable as error:
+                        LOG.warning("Фото Relay.fast недоступно: %s", type(error).__name__)
                 stored_result = {
                     "policy": VERSION, "grade": lesson.grade if lesson else None, "answer": answer.model_dump(), "photo": api_photo,
                 }
@@ -665,11 +626,7 @@ class Bot:
                 plain = readable(answer.sections[0].text)
             if answer.format == "png" and files is None:
                 try:
-                    remaining = deadline - time.time() - DELIVERY_RESERVE_SECONDS
-                    if remaining <= 0:
-                        raise TimeoutError
-                    async with asyncio.timeout(min(RENDER_RESERVE_SECONDS, remaining)):
-                        files = await self.renderer.render(answer)
+                    files = await self.renderer.render(answer)
                 except Exception as error:
                     LOG.warning("PNG недоступен: %s", type(error).__name__)
                     files = None

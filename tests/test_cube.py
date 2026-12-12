@@ -1261,12 +1261,12 @@ def test_relay_403_stops_sol_request(tmp_path, code):
     assert seen == ["gpt-6.2-sol"]
 
 
-def test_relay_read_timeout_is_configurable_and_connect_stays_bounded(tmp_path):
+def test_relay_waits_without_read_timeout_and_connect_stays_bounded(tmp_path):
     cfg = config()
     cfg.env["RELAY_READ_TIMEOUT_SECONDS"] = "180"
 
     def provider(request):
-        assert request.extensions["timeout"] == {"connect": 10, "read": 180, "write": 30, "pool": 10}
+        assert request.extensions["timeout"] == {"connect": 10, "read": None, "write": 30, "pool": 10}
         return httpx.Response(200, json={"choices": [{
             "message": {"content": answer().model_dump_json()}, "finish_reason": "stop",
         }]})
@@ -1363,21 +1363,19 @@ def test_photo_combines_analysis_and_solution_in_one_call(tmp_path):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("photo,elapsed,solved", [(False, 61, False), (True, 61, True), (True, 121, False)])
-def test_reply_window_by_request_format(tmp_path, photo, elapsed, solved):
+@pytest.mark.parametrize("photo", [False, True])
+def test_old_queued_request_is_still_processed(tmp_path, photo):
     service = bot(tmp_path)
 
     async def scenario():
         await service.handle({"update_id": 41, "message": message(photo=photo)})
-        service.store.run("UPDATE jobs SET created=created-?", (elapsed,))
+        service.store.run("UPDATE jobs SET created=created-3600")
         row, = service.store.rows("SELECT * FROM jobs")
         await service.process(row)
 
     asyncio.run(scenario())
-    assert service.solver.calls == int(solved)
-    assert service.store.rows("SELECT state FROM jobs") == [{"state": "done" if solved else "failed"}]
-    if not solved:
-        assert "Не успел" in service.telegram.calls[-1][1]["text"]
+    assert service.solver.calls == 1
+    assert service.store.rows("SELECT state FROM jobs") == [{"state": "done"}]
 
 
 def test_fifth_off_topic_question_persists_ban_and_enforces_telegram(tmp_path):
@@ -1468,7 +1466,7 @@ def test_unlocked_private_answer_and_docker_denial(tmp_path, monkeypatch):
         {"cost": 2, "private": 1, "used": 1},
     ]
 
-def test_auto_photo_extends_deadline_for_api_generation(tmp_path, monkeypatch):
+def test_photo_is_generated_even_after_long_solution(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
 
     service = bot(tmp_path, "png")
@@ -1476,7 +1474,7 @@ def test_auto_photo_extends_deadline_for_api_generation(tmp_path, monkeypatch):
     monkeypatch.setattr("cube.bot.time.time", lambda: now[0])
 
     async def solve(*args):
-        now[0] += 55
+        now[0] += 3600
         return answer("png"), None
 
     photo = AsyncMock(return_value=b"generated-image")
