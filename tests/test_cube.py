@@ -1093,7 +1093,7 @@ def test_relay_photo_analysis_solution_and_verification_use_sol(tmp_path):
     assert calls == ["gpt-6.2-sol"] * 3
 
 
-def test_relay_failure_removes_waiting_and_does_not_send_error(tmp_path, monkeypatch):
+def test_relay_failure_replaces_waiting_with_notice(tmp_path, monkeypatch):
     from cube.solver import RelayUnavailable
 
     service = bot(tmp_path)
@@ -1104,8 +1104,9 @@ def test_relay_failure_removes_waiting_and_does_not_send_error(tmp_path, monkeyp
     monkeypatch.setattr(service.solver, "solve", fail)
     asyncio.run(run_one(service, message()))
     assert [method for method, _ in service.telegram.calls if not method.startswith("get")] == [
-        "sendMessage", "deleteMessage",
+        "sendMessage", "editMessageText",
     ]
+    assert "временно недоступен" in service.telegram.calls[-1][1]["text"]
     assert service.store.rows("SELECT state FROM jobs") == [{"state": "failed"}]
 
 
@@ -1362,18 +1363,21 @@ def test_photo_combines_analysis_and_solution_in_one_call(tmp_path):
     asyncio.run(scenario())
 
 
-def test_overdue_queue_does_not_dispatch_model(tmp_path):
+@pytest.mark.parametrize("photo,elapsed,solved", [(False, 61, False), (True, 61, True), (True, 121, False)])
+def test_reply_window_by_request_format(tmp_path, photo, elapsed, solved):
     service = bot(tmp_path)
 
     async def scenario():
-        await service.handle({"update_id": 41, "message": message(photo=True)})
-        service.store.run("UPDATE jobs SET created=created-61")
+        await service.handle({"update_id": 41, "message": message(photo=photo)})
+        service.store.run("UPDATE jobs SET created=created-?", (elapsed,))
         row, = service.store.rows("SELECT * FROM jobs")
         await service.process(row)
 
     asyncio.run(scenario())
-    assert service.solver.calls == 0
-    assert service.store.rows("SELECT state FROM jobs") == [{"state": "failed"}]
+    assert service.solver.calls == int(solved)
+    assert service.store.rows("SELECT state FROM jobs") == [{"state": "done" if solved else "failed"}]
+    if not solved:
+        assert "Не успел" in service.telegram.calls[-1][1]["text"]
 
 
 def test_fifth_off_topic_question_persists_ban_and_enforces_telegram(tmp_path):
@@ -1463,3 +1467,21 @@ def test_unlocked_private_answer_and_docker_denial(tmp_path, monkeypatch):
     assert service.store.rows("SELECT cost,private,used FROM daily_requests") == [
         {"cost": 2, "private": 1, "used": 1},
     ]
+
+def test_auto_photo_extends_deadline_for_api_generation(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    service = bot(tmp_path, "png")
+    now = [time.time()]
+    monkeypatch.setattr("cube.bot.time.time", lambda: now[0])
+
+    async def solve(*args):
+        now[0] += 55
+        return answer("png"), None
+
+    photo = AsyncMock(return_value=b"generated-image")
+    monkeypatch.setattr(service.solver, "solve", solve)
+    monkeypatch.setattr(service.solver, "generate_photo", photo)
+    asyncio.run(run_one(service, message()))
+    photo.assert_awaited_once()
+    assert any(method == "editMessageMedia" for method, _ in service.telegram.calls)
