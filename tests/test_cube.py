@@ -13,7 +13,7 @@ from cube.app import create_app
 from cube.bot import Bot, WAITING
 from cube.config import Config
 from cube.render import pages
-from cube.solver import Answer, Solver, Task, identity, select_model
+from cube.solver import Answer, Solver, Task, identity
 from cube.store import Store
 from cube.telegram import mention_text, subscribed, Rejected, UnknownDelivery
 
@@ -213,7 +213,7 @@ def test_png_replaces_waiting_and_delivers_remaining(tmp_path):
     sent = next(i for i, (method, _) in enumerate(service.telegram.calls) if method == "sendMessage")
     edit = [data for method, data in service.telegram.calls if method == "editMessageMedia"]
     assert edit[0]["message_id"] == 101 + sent
-    assert [data["message_thread_id"] for method, data in service.telegram.calls if method == "sendDocument"] == ["12"]
+    assert [data["message_thread_id"] for method, data in service.telegram.calls if method == "sendPhoto"] == ["12"]
 
 
 def test_uncertain_edit_preserves_reservation(tmp_path):
@@ -271,16 +271,6 @@ def test_cache_exact_without_provider(tmp_path):
             assert response.title == answer().title
 
     asyncio.run(scenario())
-
-
-def test_model_filter():
-    task = Task(subject="geometry", difficulty=4, extracted_condition="Дано", visual_required=True)
-    models = [
-        {"id": model, "upper_request_micros": cost, "vision": vision, "enabled": True,
-         "verified_at": "2099-12-01", "max_input_bytes": 1000, "verified_difficulty": {"geometry": 4}}
-        for model, cost, vision in [("A", 100, False), ("B", 400, True), ("C", 300, True), ("D", None, True)]
-    ]
-    assert select_model(models, [task], True, 1)["id"] == "C"
 
 
 def test_html_and_health_auth(tmp_path):
@@ -397,9 +387,10 @@ def test_paid_pending_after_timeout(tmp_path):
     cfg = config()
     cfg.env["RELAY_API_KEY"] = "mock-relay"
     store = Store(tmp_path)
-    registry = [{"id": "test/model", "enabled": True, "verified_at": "2099-12-01",
+    registry = [{"id": "deepseek-v4.1-flash", "enabled": True, "verified_at": "2099-12-01",
                  "upper_request_micros": 9_000_000, "vision": False, "max_input_bytes": 1000,
                  "max_output_tokens": 200, "verified_difficulty": {"math": 5}}]
+    registry.append(registry[0] | {"id": "gpt-6.2-astra"})
     store.run("INSERT INTO kv VALUES ('models',?)", (json.dumps(registry),))
     analysis = Analysis(tasks=[Task(subject="math", difficulty=4,
                                   extracted_condition="Синтетическое условие", visual_required=False)])
@@ -611,7 +602,7 @@ def test_delivery_continues_after_confirmed_part_without_duplicate(tmp_path, mon
     asyncio.run(service.process(row))
     assert service.solver.calls == 1
     assert sum(method == "editMessageMedia" for method, _ in service.telegram.calls) == 1
-    assert sum(method == "sendDocument" for method, _ in service.telegram.calls) == 1
+    assert sum(method == "sendPhoto" for method, _ in service.telegram.calls) == 1
     assert service.store.rows("SELECT progress,state FROM jobs") == [{"progress": 2, "state": "done"}]
     assert service.store.rows("SELECT state FROM quota") == [{"state": "used"}]
     assert not service.store.rows("SELECT * FROM delivery_checkpoint")
@@ -727,7 +718,7 @@ def test_all_subject_templates_and_longest_command():
     from cube.school import REGISTRY, command, template
 
     files = [template(subject, grade) for subject in REGISTRY for grade in range(7, 12)]
-    assert len(files) == len(set(files)) == 120
+    assert len(files) == len(set(files)) == 130
     assert "Класс: 7" in template("physics", 7)
     assert "Класс: 11" in template("physics", 11)
     assert command("ИСТОРИЯ   БЕЛАРУСИ — объясни") == ("history_belarus", "объясни")
@@ -809,7 +800,7 @@ def test_third_strike_during_multipart_delivery_stops_remaining_pages(tmp_path, 
 
     monkeypatch.setattr(service.telegram, "call", exit_after_first_page)
     asyncio.run(run_one(service, message()))
-    assert not any(method == "sendDocument" for method, _ in service.telegram.calls)
+    assert not any(method == "sendPhoto" for method, _ in service.telegram.calls)
     assert service.store.rows("SELECT count FROM strikes") == [{"count": 3}]
     assert service.store.rows("SELECT state,progress FROM jobs") == [{"state": "failed", "progress": 1}]
 
@@ -828,13 +819,14 @@ def test_subject_template_reaches_first_call_and_server_grade_overrides_request(
     async def scenario():
         async with httpx.AsyncClient() as client:
             solver = Solver(config(), Store(tmp_path), client)
-            solver.sense_request = AsyncMock(return_value=analyses)
+            solver.relay_request = AsyncMock(side_effect=[analyses, answer(), analyses, answer()])
+            solver.verify = AsyncMock()
             for grade in (7, 11):
                 lesson = Lesson(grade, "physics", {}, "CubeBot")
                 result, question = await solver.solve(f"grade-{grade}", "Объясни, как для класса 11", [], lesson)
                 assert question is None and result.grade == grade and result.subject == "physics"
-            prompts = [call.args[0] for call in solver.sense_request.await_args_list]
-            assert "Класс: 7" in prompts[0] and "Класс: 11" in prompts[1]
+            prompts = [call.args[0] for call in solver.relay_request.await_args_list]
+            assert "Класс: 7" in prompts[0] and "Класс: 11" in prompts[2]
             assert prompts[0] != prompts[1]
 
     asyncio.run(scenario())
@@ -952,15 +944,15 @@ def test_full_text_candidates_are_filtered_and_require_semantic_confirmation(tmp
     async def scenario():
         async with httpx.AsyncClient() as client:
             solver = Solver(config(), store, client)
-            solver.sense_request = AsyncMock(return_value=Equivalence(matches=[0]))
+            solver.relay_request = AsyncMock(return_value=Equivalence(matches=[0]))
             gate = AsyncMock()
             assert await solver.similar_solution(task.extracted_condition, task, partition, gate) == answer()
-            solver.sense_request.assert_awaited_once()
+            solver.relay_request.assert_awaited_once()
             assert await solver.similar_solution(task.extracted_condition.replace("20", "30"),
                                                  task, partition, gate) is None
             assert await solver.similar_solution(task.extracted_condition, task, "other-grade", gate) is None
             assert gate.await_count == 1
-            solver.sense_request.return_value = Equivalence(matches=[0, 0])
+            solver.relay_request.return_value = Equivalence(matches=[0, 0])
             assert await solver.similar_solution(task.extracted_condition, task, partition, gate) is None
 
     asyncio.run(scenario())
@@ -1046,3 +1038,91 @@ def test_orthographic_views_share_scale_and_reject_invalid_wireframes():
         Orthographic.model_validate(spec | {"edges": [{"start": 0, "end": 99}]})
     with pytest.raises(ValidationError):
         Orthographic.model_validate(spec | {"edges": [*spec["edges"], {"start": 1, "end": 0}]})
+
+
+def test_relay_subject_routes():
+    from cube.routes import models_for
+
+    assert models_for("chemistry", "Растворимость") == ("deepseek-v4.1-flash", "gpt-6.2-astra")
+    assert models_for("informatics", "Циклы") == ("deepseek-v4.1-flash", "gpt-6.2-sol", "claude-sonnet-5-5")
+    assert models_for("informatics", "Сложный код")[0] == "claude-sonnet-5-5"
+    assert models_for("biology", "Скрещивание")[0] == "deepseek-v4.1-flash"
+    assert models_for("foreign_language", "Эссе")[0] == "claude-haiku-5-5"
+    assert models_for("art", "Эпоха Возрождения")[0] == "glm-5.3-flash"
+    assert models_for("geography", "Контурная карта")[0] == "gemini-4-hydrogen"
+    assert models_for("chemistry", "Фото", visual=True) == ("gemini-4-hydrogen",)
+    assert models_for("history", "ЦЭ")[0] == "gpt-6.2-astra"
+
+
+def test_relay_only_photo_analysis_then_subject_fallback(tmp_path):
+    from cube.school import Lesson
+
+    cfg = config()
+    cfg.env["RELAY_API_KEY"] = "mock-relay"
+    store = Store(tmp_path)
+    calls = []
+
+    def provider(request):
+        assert request.url.host == "relay.fast"
+        payload = json.loads(request.content)
+        model = payload["model"]
+        calls.append(model)
+        if len(calls) == 1:
+            assert payload["messages"][1]["content"][1]["type"] == "image_url"
+            result = {"scope_status": "in_scope", "scope_reason_code": "school_task",
+                      "complete_transcript": True, "subject_id": "chemistry",
+                      "tasks": [{"subject": "chemistry", "difficulty": 4,
+                                 "extracted_condition": "Найдите массу соли", "visual_required": False}]}
+        elif model == "deepseek-v4.1-flash":
+            return httpx.Response(404)
+        elif model == "gpt-6.2-astra":
+            result = {"title": "Растворимость", "format": "png", "sections": [{"text": "Решение по условию."}]}
+        else:
+            result = {"accepted": True, "issue": ""}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(result)},
+                                                     "finish_reason": "stop"}]})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            response, question = await Solver(cfg, store, client).solve(
+                "photo", "Реши задачу", [b"\xff\xd8\xffmock"], Lesson(10, None, {}, "CubeBot"),
+            )
+            assert question is None and response.format == "png" and response.grade == 10
+
+    asyncio.run(scenario())
+    assert calls == ["gemini-4-hydrogen", "deepseek-v4.1-flash", "gpt-6.2-astra", "grok-4.7"]
+    assert store.rows("SELECT state,micros FROM spending WHERE id='photo~1'") == [{"state": "rejected", "micros": 0}]
+
+
+def test_relay_failure_removes_waiting_and_does_not_send_error(tmp_path, monkeypatch):
+    from cube.solver import RelayUnavailable
+
+    service = bot(tmp_path)
+
+    async def fail(*args):
+        raise RelayUnavailable("Сбой Relay.fast")
+
+    monkeypatch.setattr(service.solver, "solve", fail)
+    asyncio.run(run_one(service, message()))
+    assert [method for method, _ in service.telegram.calls if not method.startswith("get")] == [
+        "sendMessage", "deleteMessage",
+    ]
+    assert service.store.rows("SELECT state FROM jobs") == [{"state": "failed"}]
+
+
+def test_readable_math_and_html_delivery(tmp_path, monkeypatch):
+    from cube.solver import Section, simple_calculation
+
+    assert "2 + 2 × 2 = 6" in simple_calculation("2+2×2", []).plain()
+    service = bot(tmp_path)
+
+    async def solved(*args):
+        return Answer(title="Ответ", format="text", sections=[
+            Section(text=r"Ответ: \text{CuCl}_2, 1 < 2"),
+        ]), None
+
+    monkeypatch.setattr(service.solver, "solve", solved)
+    asyncio.run(run_one(service, message()))
+    edit, = [data for method, data in service.telegram.calls if method == "editMessageText"]
+    assert edit["parse_mode"] == "HTML"
+    assert "CuCl₂, 1 &lt; 2" in edit["text"] and "<b>Ответ:" in edit["text"]

@@ -172,7 +172,7 @@ class Store:
             if not item or item["state"] not in {"pending", "estimated"}:
                 return False
             if con.execute(
-                "SELECT 1 FROM jobs WHERE id=? AND state IN ('solving','resume')", (operation,),
+                "SELECT 1 FROM jobs WHERE id=? AND state IN ('solving','resume')", (operation.split("~", 1)[0],),
             ).fetchone():
                 return False
             con.execute("UPDATE spending SET micros=?,state='confirmed' WHERE id=?", (micros, operation))

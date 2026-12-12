@@ -74,7 +74,6 @@ class Config:
             return ""
         parts = urlsplit(url)
         allowed = {
-            "SENSENOVA_BASE_URL": {"token.sensenova.cn", *self.get("SENSENOVA_ALLOWED_HOSTS").split(",")},
             "RELAY_BASE_URL": {"relay.fast"},
         }[key]
         if parts.scheme != "https" or parts.netloc not in allowed or not parts.netloc:

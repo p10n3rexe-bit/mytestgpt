@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 from .membership import Banned, banned, channel_event, mark_bot_rights, welcome_transition
 from .render import slices
 from .school import BAN, VERSION, Lesson, command, local_response
-from .solver import Answer, Unavailable
+from .solver import Answer, RelayUnavailable, Unavailable
+from .telegram_format import html_reply, readable
 from .telegram import Rejected, UnknownDelivery, mention_text, subscribed
 
 WAITING = (
@@ -167,15 +168,17 @@ class Bot:
             mention = f'<a href="tg://user?id={int(user["id"])}">{name}</a>'
             username = html.escape(self.username)
             custom = self.store.kv("templates", {}).get("welcome")
-            text = (f"<b>✦ Cube LLM | {grade} класс</b>\n\nДобро пожаловать, {mention}!\n\n"
-                    + (html.escape(custom) if custom else
-                       "Мы — команда Cube LLM. Здесь вы можете получить помощь с учебными заданиями, "
-                       "формулами, графиками и объяснениями по школьным предметам.") +
-                    f"\n\nЧтобы обратиться к нам, напишите @{username} и отправьте вопрос или фотографию. "
-                    f"Например: @{username} математика.\n\nБез подписки на основной канал и канал {grade} класса "
-                    "доступен один ответ в сутки. Подписка на оба канала снимает это ограничение при отсутствии "
-                    "блокировки. За подтверждённые отписки начисляются страйки: три страйка — бессрочная "
-                    "блокировка доступа к боту.")
+            text = (
+                f"<b>✦ Cube LLM · {grade} класс</b>\nПривет, {mention}!\n\n"
+                + (html.escape(custom) + "\n\n" if custom else "")
+                + "<b>Как задать вопрос</b>\n"
+                f"• <b>Текстом:</b> @{username} физика — объясни закон Ома.\n"
+                f"• <b>С фото:</b> прикрепи снимок задания с подписью @{username} химия.\n"
+                f"• <b>В ответ на сообщение:</b> ответь на задание и упомяни @{username}.\n\n"
+                "<b>Доступ</b>\n"
+                "Без обеих подписок — один ответ в сутки. Ссылки на каналы ниже. "
+                "Три подтверждённые отписки приводят к блокировке."
+            )
             try:
                 await self.telegram.call("sendMessage", {
                     "chat_id": chat, "text": text, "parse_mode": "HTML",
@@ -471,19 +474,27 @@ class Bot:
                     raise Unavailable("Учебные настройки изменились. Отправьте условие повторно.")
                 answer = Answer.model_validate(stored_result["answer"])
             files = None
-            plain = answer.plain()
+            plain = readable(answer.plain())
+            if answer.title == "Ответ" and len(answer.sections) == 1 and not answer.sections[0].heading:
+                plain = readable(answer.sections[0].text)
             if answer.format == "png":
                 try:
                     files = await self.renderer.render(answer)
                 except Exception as error:
                     LOG.warning("PNG недоступен: %s", type(error).__name__)
-                    plain = "PNG сформировать не удалось. Полное решение ниже.\n\n" + plain
+                    files = None
             missing = await self.processing_membership(job)
             if not self.authorize(job, missing):
                 if job["progress"]:
                     raise UnknownDelivery("partial")
                 raise QuotaReached(missing)
-            await self.deliver(job, plain, files)
+            try:
+                await self.deliver(job, plain, files)
+            except Rejected:
+                if not files or job["progress"]:
+                    raise
+                self.store.run("DELETE FROM delivery_checkpoint WHERE job=?", (job_id,))
+                await self.deliver(job, plain, None)
             if missing:
                 try:
                     await self.notice(job, USED, missing)
@@ -504,6 +515,14 @@ class Bot:
             if not job["progress"]:
                 try:
                     await self.status(job, BAN)
+                except (Rejected, UnknownDelivery):
+                    pass
+        except RelayUnavailable as error:
+            LOG.warning("Задание Relay.fast не завершено: %s", type(error).__name__)
+            self.store.finish(job_id, False)
+            if job["waiting"]:
+                try:
+                    await self.telegram.call("deleteMessage", {"chat_id": chat, "message_id": job["waiting"]})
                 except (Rejected, UnknownDelivery):
                     pass
         except (Rejected, Unavailable, ValueError) as error:
@@ -580,20 +599,20 @@ class Bot:
                 try:
                     if pngs:
                         await self.telegram.call("editMessageMedia", {
-                            **edit, "media": json.dumps({"type": "document", "media": "attach://page"}),
+                            **edit, "media": json.dumps({"type": "photo", "media": "attach://page"}),
                         }, {"page": ("solution-1.png", part, "image/png")})
                     else:
-                        await self.telegram.call("editMessageText", edit | {"text": part})
+                        await self.telegram.call("editMessageText", edit | {"text": html_reply(part), "parse_mode": "HTML"})
                 except Rejected:
                     fallback = True
             if index or fallback:
                 if pngs:
                     data = {k: json.dumps(v) if isinstance(v, dict) else str(v) for k, v in reply.items()}
-                    await self.telegram.call("sendDocument", data, {
-                        "document": (f"solution-{index + 1}.png", part, "image/png"),
+                    await self.telegram.call("sendPhoto", data, {
+                        "photo": (f"solution-{index + 1}.png", part, "image/png"),
                     })
                 else:
-                    await self.telegram.call("sendMessage", reply | {"text": part})
+                    await self.telegram.call("sendMessage", reply | {"text": html_reply(part), "parse_mode": "HTML"})
             self.store.record_delivery(job["id"], index + 1, index + 1 == len(parts), fallback)
         if fallback:
             try:

@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import telegram_id
+from .routes import ROUTES
 from .school import REGISTRY
 from .solver import Answer, SUBJECTS
 
@@ -250,6 +251,7 @@ def build_admin(config, store, client, vault):
                 "WHERE state IN ('uncertain','queued','ready') ORDER BY created DESC LIMIT 50"
             ),
             "quota": store.rows("SELECT day,state,COUNT(*) AS count FROM quota GROUP BY day,state ORDER BY day DESC LIMIT 20"),
+            "relay_routes": ROUTES,
             "spending": store.rows("SELECT period,state,SUM(micros) AS micros FROM spending GROUP BY period,state"),
             "keys": store.rows("SELECT fingerprint,account,label,enabled FROM pool"),
             "spending_review": store.rows(
@@ -493,16 +495,6 @@ output{display:block;color:#09676c;min-height:25px}label{display:block}
 <section><details><summary>Сверка расходов Relay.fast</summary><div id="spending-review"></div></details></section>
 <section><details><summary>Предметные шаблоны</summary><textarea id="templates" aria-label="Шаблоны JSON"></textarea>
 <button data-save="templates">Сохранить</button> <button data-rollback="templates">Вернуть предыдущие</button></details></section>
-<section><details><summary>Ключи SenseNova</summary><div id="keys"></div><form id="pool-window">
-<label>Группа ключей или runtime для ключа из окружения<input name="account" required></label>
-<label>Окно<select name="window"><option value="short">Короткое</option><option value="weekly">Недельное</option></select></label>
-<label>Блокировка до (местное время; пустое поле снимает блокировку)<input name="until" type="datetime-local"></label>
-<button>Записать окно</button></form><form id="key-form">
-<label>Группа общей квоты<input name="account" required></label><label>Название<input name="label" required></label>
-<label>Ключ<input name="secret" type="password" autocomplete="off" required></label><button>Добавить</button></form><details><summary>Импорт ключей списком</summary>
-<form id="key-import"><label>Массив JSON с полями account, label и secret
-<textarea name="entries" required spellcheck="false" autocomplete="off"></textarea></label>
-<button>Импортировать</button></form></details></details></section>
 <section><details><summary>Очередь и сверка доставки</summary><div id="jobs"></div></details></section>
 <section><details><summary>База решений</summary><form id="search"><input name="q" aria-label="Поиск"><button>Найти</button></form>
 <div id="cache"></div></details></section></main><script src="/admin/ui.js" defer></script></html>"""
@@ -526,7 +518,7 @@ function perform(action) {
 }
 const pretty = value => JSON.stringify(value, null, 2);
 async function refresh() {
-  const {models, settings, templates, keys, review_jobs, spending_review, ...overview} = await api('overview');
+  const {models, settings, templates, keys, windows, review_jobs, spending_review, ...overview} = await api('overview');
   el('overview').textContent = pretty(overview);
   for (const [name,value] of Object.entries({settings,models,templates})) el(name).value = pretty(value);
   el('jobs').replaceChildren();
@@ -573,22 +565,7 @@ async function refresh() {
     });
     el('spending-review').append(row);
   }
-  el('keys').replaceChildren();
-  for (const item of keys) {
-    const row = document.createElement('p');
-    row.textContent = item.label + ' / ' + item.account + ' ';
-    for (const [operation,label] of [[item.enabled ? 'disable' : 'enable', item.enabled ? 'Отключить' : 'Включить'],['delete','Удалить']]) {
-      const button = document.createElement('button');
-      button.textContent = label;
-      button.onclick = perform(async () => {
-        if (operation === 'delete' && !confirm('Удалить ключ?')) return;
-        await api('keys/' + item.fingerprint + '/' + operation, 'POST');
-        await refresh();
-      });
-      row.append(button, ' ');
-    }
-    el('keys').append(row);
-  }
+
 }
 document.querySelectorAll('[data-save]').forEach(button => button.onclick = perform(async () => {
   const name = button.dataset.save;
@@ -598,22 +575,6 @@ document.querySelectorAll('[data-save]').forEach(button => button.onclick = perf
 document.querySelectorAll('[data-rollback]').forEach(button => button.onclick = perform(async () => {
   await api('rollback/' + button.dataset.rollback,'POST'); await refresh();
 }));
-el('pool-window').onsubmit = perform(async event => {
-  const {account,window,until} = Object.fromEntries(new FormData(event.target));
-  await api('pool/' + encodeURIComponent(account) + '/' + window, 'PUT', {
-    until: until ? Math.floor(new Date(until).getTime() / 1000) : 0
-  });
-  await refresh();
-});
-el('key-form').onsubmit = perform(async event => {
-  await api('keys','POST',Object.fromEntries(new FormData(event.target))); event.target.reset(); await refresh();
-});
-el('key-import').onsubmit = perform(async event => {
-  const values = JSON.parse(new FormData(event.target).get('entries'));
-  await api('keys/import','POST',values);
-  event.target.reset();
-  await refresh();
-});
 el('logout').onclick = perform(async () => { await api('logout','POST'); location.assign('/admin/login'); });
 async function search() {
   const q = new FormData(el('search')).get('q');
