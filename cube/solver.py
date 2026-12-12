@@ -264,6 +264,12 @@ class Solver:
         if not base or not key or not model:
             raise Unavailable("Провайдер решения пока недоступен.")
         try:
+            read_timeout = int(self.config.get("RELAY_READ_TIMEOUT_SECONDS", "120"))
+        except ValueError:
+            read_timeout = 120
+        read_timeout = max(15, min(read_timeout, 240))
+        started = time.monotonic()
+        try:
             response = await self.client.post(
                 base + "/chat/completions",
                 headers={"Authorization": "Bearer " + key},
@@ -284,7 +290,7 @@ class Solver:
                            "Не угадывай координаты или границы по нечитаемому изображению."},
                           {"role": "user", "content": data},
                       ]},
-                timeout=60,
+                timeout=httpx.Timeout(read_timeout, connect=10, pool=10, write=30),
             )
             if response.status_code >= 400:
                 raise ProviderError(response.status_code,
@@ -315,7 +321,8 @@ class Solver:
             raise ConnectionUnavailable("Не удалось установить соединение с Relay.fast.") from None
         except httpx.HTTPError as error:
             reason = type(error).__name__
-            LOG.warning("Relay.fast: %s transport=%s", model, reason)
+            LOG.warning("Relay.fast: %s transport=%s elapsed=%.1fs read_timeout=%ss",
+                        model, reason, time.monotonic() - started, read_timeout)
             raise UncertainRelay("Результат запроса Relay.fast неизвестен.") from None
         except (KeyError, TypeError, IndexError, AttributeError, ValueError):
             raise InvalidAnswer("Не удалось получить полный проверяемый ответ.") from None

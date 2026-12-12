@@ -1253,3 +1253,21 @@ def test_relay_source_specific_403_tries_reserve_but_other_403_stops(tmp_path):
 
     asyncio.run(scenario())
     assert seen == ["primary", "reserve", "blocked"]
+
+
+def test_relay_read_timeout_is_configurable_and_connect_stays_bounded(tmp_path):
+    cfg = config()
+    cfg.env["RELAY_READ_TIMEOUT_SECONDS"] = "180"
+
+    def provider(request):
+        assert request.extensions["timeout"] == {"connect": 10, "read": 180, "write": 30, "pool": 10}
+        return httpx.Response(200, json={"choices": [{
+            "message": {"content": answer().model_dump_json()}, "finish_reason": "stop",
+        }]})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            solver = Solver(cfg, Store(tmp_path), client)
+            assert await solver.request("https://relay.fast/v1", "test", "model", "system", "question", Answer) == answer()
+
+    asyncio.run(scenario())
