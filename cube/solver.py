@@ -264,11 +264,6 @@ class Solver:
     async def request(self, base, key, model, system, data, schema, output_limit=6000):
         if not base or not key or not model:
             raise Unavailable("Провайдер решения пока недоступен.")
-        try:
-            read_timeout = int(self.config.get("RELAY_READ_TIMEOUT_SECONDS", "120"))
-        except ValueError:
-            read_timeout = 120
-        read_timeout = max(15, min(read_timeout, 240))
         started = time.monotonic()
         try:
             if schema is None:
@@ -297,7 +292,7 @@ class Solver:
                       ]}
             response = await self.client.post(
                 base + path, headers={"Authorization": "Bearer " + key}, json=payload,
-                timeout=httpx.Timeout(read_timeout, connect=10, pool=10, write=30),
+                timeout=httpx.Timeout(None, connect=10, pool=10, write=30),
             )
             if response.status_code >= 400:
                 raise ProviderError(response.status_code,
@@ -362,8 +357,8 @@ class Solver:
             raise ConnectionUnavailable("Не удалось установить соединение с Relay.fast.") from None
         except httpx.HTTPError as error:
             reason = type(error).__name__
-            LOG.warning("Relay.fast: %s transport=%s elapsed=%.1fs read_timeout=%ss",
-                        model, reason, time.monotonic() - started, read_timeout)
+            LOG.warning("Relay.fast: %s transport=%s elapsed=%.1fs",
+                        model, reason, time.monotonic() - started)
             raise UncertainRelay("Результат запроса Relay.fast неизвестен.") from None
 
     async def analysis(self, text, images, lesson=None):
