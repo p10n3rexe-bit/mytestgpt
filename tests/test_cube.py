@@ -1572,20 +1572,32 @@ def test_referral_start_leads_through_main_subscription_to_class_links(tmp_path)
     asyncio.run(scenario())
 
 
-def test_group_subscription_button_opens_private_verification(tmp_path):
+def test_group_subscription_button_verifies_in_same_group(tmp_path):
     service = bot(tmp_path)
     service.telegram.left.add(-900)
-    asyncio.run(run_one(service, message()))
-    prompt = service.telegram.calls[-1][1]
-    url = prompt["reply_markup"]["inline_keyboard"][-1][0]["url"]
-    argument = url.split("?start=")[1]
-    assert argument.startswith("check_")
-    service.telegram.left.clear()
-    asyncio.run(run_one(service, {
-        "chat": {"id": 50, "type": "private"}, "from": {"id": 50},
-        "message_id": 2, "text": f"/start {argument}",
-    }, update=2))
-    assert "Подписки подтверждены" in service.telegram.calls[-1][1]["text"]
+
+    async def scenario():
+        await run_one(service, message())
+        prompt = service.telegram.calls[-1][1]
+        button = prompt["reply_markup"]["inline_keyboard"][-1][0]
+        row, = service.store.rows("SELECT * FROM callbacks")
+        assert button == {"text": "Проверить подписку", "callback_data": row["id"]}
+        service.telegram.left.clear()
+        service.telegram.calls.clear()
+        await service.handle({"callback_query": {
+            "id": "test", "data": button["callback_data"], "from": {"id": 50},
+            "message": {"chat": {"id": -1001, "type": "supergroup"}, "message_id": row["message"]},
+        }})
+        checked = {data["chat_id"] for method, data in service.telegram.calls
+                   if method == "getChatMember" and data["user_id"] == 50}
+        assert checked == {-900, -907}
+        method, edit = service.telegram.calls[-1]
+        assert method == "editMessageText"
+        assert edit["chat_id"] == -1001 and edit["message_id"] == row["message"]
+        assert "Подписки подтверждены" in edit["text"]
+        assert not any(method == "sendMessage" for method, _ in service.telegram.calls)
+
+    asyncio.run(scenario())
 
 
 def test_admin_uses_group_and_private_without_access_quotas(tmp_path, monkeypatch):

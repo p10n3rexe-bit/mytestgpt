@@ -419,7 +419,7 @@ class Bot:
                 sent = await self.telegram.call("sendMessage", {
                     "chat_id": chat, "text": text, "parse_mode": "HTML",
                     **({"message_thread_id": thread} if thread else {}),
-                    "reply_markup": self.markup(channels.values(), action, chat),
+                    "reply_markup": self.markup(channels.values(), action),
                 })
                 self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
                                (action, chat, user["id"], sent["message_id"], time.time() + 600))
@@ -543,17 +543,16 @@ class Bot:
         ):
             return
         action = secrets.token_urlsafe(24)
-        markup = self.markup(missing, action, job["chat"])
+        markup = self.markup(missing, action)
         sent = await self.telegram.call("sendMessage", self.reply(job) | {"text": text, "reply_markup": markup})
         self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
                        (action, job["chat"], job["user"], sent["message_id"], time.time() + 600))
 
-    def markup(self, missing, action, chat=None):
-        button = ({"url": f"https://t.me/{self.username}?start=check_{action}"}
-                  if chat in self.config.groups else {"callback_data": action})
+    @staticmethod
+    def markup(missing, action):
         return {"inline_keyboard": [
             *[[{"text": c.label, "url": c.url}] for c in missing],
-            [{"text": "Проверить подписку", **button}],
+            [{"text": "Проверить подписку", "callback_data": action}],
         ]}
 
     async def callback(self, query):
@@ -611,7 +610,7 @@ class Bot:
                 "chat_id": chat, "message_id": msg["message_id"],
                 "text": TEMPORARY if missing is None else "Подпишитесь на оставшиеся каналы и проверьте подписку ещё раз." if missing else
                 f"Подписки подтверждены. Доступен общий суточный лимит. Повторите обращение к @{self.username}.",
-                "reply_markup": self.markup(missing or [], new, chat) if missing is None or missing else {"inline_keyboard": []},
+                "reply_markup": self.markup(missing or [], new) if missing is None or missing else {"inline_keyboard": []},
             })
         except (Rejected, UnknownDelivery):
             return
@@ -789,7 +788,7 @@ class Bot:
             action = secrets.token_urlsafe(24)
             markup = None
             if error.missing:
-                markup = self.markup(error.missing, action, chat)
+                markup = self.markup(error.missing, action)
             try:
                 status_id = await self.status(job, str(error), markup)
             except (Rejected, UnknownDelivery):
