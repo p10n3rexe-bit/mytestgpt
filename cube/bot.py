@@ -53,11 +53,13 @@ def requested_text(request):
 
 
 def solution_format(answer, request, has_images):
-    if requested_photo(request):
-        return "png"
     if requested_text(request):
         return "text"
-    if has_images or len(answer.plain()) >= 950 or len(answer.sections) >= 3:
+    if any(section.table for section in answer.sections):
+        return "png"
+    if answer.subject not in {"math", "mathematics", "algebra", "geometry", "physics"}:
+        return "text"
+    if requested_photo(request) or has_images or len(answer.plain()) >= 950 or len(answer.sections) >= 3:
         return "png"
     return answer.format
 
