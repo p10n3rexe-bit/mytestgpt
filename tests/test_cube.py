@@ -1319,13 +1319,17 @@ def test_long_solutions_use_png_and_text_override_is_honored():
     from cube.bot import solution_format
     from cube.solver import Section
 
-    short = Answer(title="Ответ", format="text", sections=[Section(text="6")])
+    short = Answer(title="Ответ", subject="algebra", format="text", sections=[Section(text="6")])
     detailed = short.model_copy(update={"sections": [Section(text="Решение. " * 120)]})
     assert solution_format(short, "2+2×2", False) == "text"
     assert solution_format(short, "пришли решение в фото", False) == "png"
     assert solution_format(short, "реши", True) == "png"
     assert solution_format(detailed, "реши №27", False) == "png"
     assert solution_format(detailed, "ответь только текстом", True) == "text"
+    essay = detailed.model_copy(update={"subject": "belarusian_literature", "format": "png"})
+    assert solution_format(essay, "пришли решение в фото", True) == "text"
+    assert solution_format(answer(), "реши", False) == "png"
+    assert solution_format(answer(), "ответь текстом", False) == "text"
 
 
 def test_page_splitting_preserves_display_formula():
@@ -1483,3 +1487,20 @@ def test_photo_is_generated_even_after_long_solution(tmp_path, monkeypatch):
     asyncio.run(run_one(service, message()))
     photo.assert_awaited_once()
     assert any(method == "editMessageMedia" for method, _ in service.telegram.calls)
+
+
+def test_long_literature_answer_skips_image_api(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from cube.solver import Section
+
+    service = bot(tmp_path)
+    essay = Answer(title="Сочинение", subject="belarusian_literature", format="png",
+                   sections=[Section(text="Тэкст сачынення. " * 200)])
+    service.solver.result = essay
+    generate = AsyncMock()
+    monkeypatch.setattr(service.solver, "generate_photo", generate)
+    asyncio.run(run_one(service, message(photo=True)))
+    generate.assert_not_awaited()
+    assert any(method == "editMessageText" for method, _ in service.telegram.calls)
+    assert service.store.rows("SELECT state FROM jobs") == [{"state": "done"}]
