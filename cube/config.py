@@ -26,6 +26,7 @@ class Config:
         self.token = self.get("BOT_TOKEN") or self.get("TELEGRAM_BOT_TOKEN")
         self.diagnostics = []
         self.groups = {}
+        self.group_urls = {}
         self.channels = {}
         invalid = set()
         for key, raw in self.env.items():
@@ -46,6 +47,12 @@ class Config:
                 invalid.add(chat)
                 self.diagnostics.append(f"{key}: конфликт классов")
             self.groups[chat] = int(grade)
+            url = self.get(f"chat_url_{match[1]}")
+            if url:
+                if re.fullmatch(r"https://t\.me/(?:\+|joinchat/)?[A-Za-z0-9_-]+", url):
+                    self.group_urls[chat] = url
+                else:
+                    self.diagnostics.append(f"chat_url_{match[1]}: недопустимая ссылка")
         for chat in invalid:
             self.groups.pop(chat, None)
         for grade in (0, 7, 8, 9, 10, 11):
@@ -64,6 +71,12 @@ class Config:
             if grade in self.channels and 0 in self.channels:
                 if self.channels[grade].id == self.channels[0].id:
                     self.diagnostics.append(f"GRADE_{grade}: совпадает с основным каналом")
+
+    def admin_ids(self):
+        try:
+            return {telegram_id(value.strip()) for value in self.get("ADMIN_TELEGRAM_IDS").split(",") if value.strip()}
+        except ValueError:
+            return set()
 
     def get(self, key, default=""):
         return self.env.get(key, "").strip() or default

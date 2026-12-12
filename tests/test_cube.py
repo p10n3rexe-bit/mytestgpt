@@ -1540,3 +1540,71 @@ def test_leave_in_first_channel_invalidates_full_subscription_check(tmp_path, mo
     monkeypatch.setattr(service.telegram, "call", concurrent_leave)
     with pytest.raises(Rejected, match="membership_changed"):
         asyncio.run(service.missing(-1001, 50))
+
+
+def test_referral_start_leads_through_main_subscription_to_class_links(tmp_path):
+    service = bot(tmp_path)
+    service.store.referral_start(123, None, "owner")
+    service.config.group_urls[-1001] = "https://t.me/+testClassLink"
+    dm = {"id": 50, "type": "private"}
+    incoming = {"chat": dm, "from": {"id": 50}, "message_id": 1, "text": "/start ref_owner"}
+
+    async def click(action):
+        await service.callback({"id": "test", "data": action, "from": {"id": 50}, "message": {"chat": dm}})
+        return service.telegram.calls[-1][1]["reply_markup"]["inline_keyboard"]
+
+    async def scenario():
+        await run_one(service, incoming)
+        start = service.telegram.calls[-1][1]
+        assert start["link_preview_options"] == {"is_disabled": True}
+        assert service.store.referral_counts(123) == (0, 1)
+        assert [x[0]["url"] for x in start["reply_markup"]["inline_keyboard"] if "url" in x[0]] == [
+            service.config.channels[0].url
+        ]
+        service.telegram.left.add(-900)
+        assert (await click("join:7"))[0][0]["text"] == "Основной канал"
+        service.telegram.left.clear()
+        assert "7 класс" in {row[0]["text"] for row in await click("join:main")}
+        assert [row[0].get("url") for row in (await click("join:7"))[:2]] == [
+            service.config.channels[7].url, "https://t.me/+testClassLink",
+        ]
+
+    asyncio.run(scenario())
+
+
+def test_group_subscription_button_opens_private_verification(tmp_path):
+    service = bot(tmp_path)
+    service.telegram.left.add(-900)
+    asyncio.run(run_one(service, message()))
+    prompt = service.telegram.calls[-1][1]
+    url = prompt["reply_markup"]["inline_keyboard"][-1][0]["url"]
+    argument = url.split("?start=")[1]
+    assert argument.startswith("check_")
+    service.telegram.left.clear()
+    asyncio.run(run_one(service, {
+        "chat": {"id": 50, "type": "private"}, "from": {"id": 50},
+        "message_id": 2, "text": f"/start {argument}",
+    }, update=2))
+    assert "Подписки подтверждены" in service.telegram.calls[-1][1]["text"]
+
+
+def test_admin_uses_group_and_private_without_access_quotas(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    service = bot(tmp_path)
+    service.config.env["ADMIN_TELEGRAM_IDS"] = "50"
+    service.telegram.left.update({-900, -907})
+    solve_private = AsyncMock(return_value=(answer(), None))
+    monkeypatch.setattr(service.solver, "solve_private", solve_private, raising=False)
+
+    async def scenario():
+        for number in range(1, 7):
+            await run_one(service, message(number=number), number)
+        await run_one(service, {"chat": {"id": 50, "type": "private"}, "from": {"id": 50},
+                                "message_id": 7, "text": "Объясни задачу"}, 7)
+
+    asyncio.run(scenario())
+    assert service.solver.calls == 6
+    solve_private.assert_awaited_once()
+    assert not service.store.rows("SELECT * FROM daily_requests")
+    assert not any(method == "getChatMember" for method, _ in service.telegram.calls)

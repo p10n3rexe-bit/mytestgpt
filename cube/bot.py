@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 from datetime import datetime
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from .membership import Banned, banned, channel_event, mark_bot_rights, record_off_topic, topic_banned, welcome_transition
@@ -84,12 +85,17 @@ class Bot:
     def day(self):
         return datetime.now(ZoneInfo(self.config.get("DAILY_QUOTA_TIMEZONE", "Europe/Minsk"))).date().isoformat()
 
+    def access_banned(self, user):
+        return user not in self.config.admin_ids() and banned(self.store, user)
+
     def ban_message(self, user):
         if topic_banned(self.store, user):
             return "Доступ заблокирован бессрочно за 5 обращений вне школьной темы."
         return BAN
 
     def off_topic_warning(self, job, message):
+        if job["user"] in self.config.admin_ids():
+            return message
         targets = {job["chat"], *(channel.id for channel in self.config.channels.values())}
         count = record_off_topic(self.store, job, targets)
         if count == 5:
@@ -112,8 +118,10 @@ class Bot:
             else:
                 self.store.run("DELETE FROM topic_ban_targets WHERE user=? AND chat=?", (user, chat))
 
-    async def missing(self, chat, user):
-        if banned(self.store, user):
+    async def missing(self, chat, user, *, onboarding=False):
+        if not onboarding and user in self.config.admin_ids():
+            return []
+        if self.access_banned(user):
             raise Banned(BAN)
         grades = (0,) if chat == user else (self.config.groups[chat], 0)
         try:
@@ -151,7 +159,7 @@ class Bot:
                     confirmed.append((channel.id, user))
                 else:
                     missing.append(channel)
-        if banned(self.store, user):
+        if self.access_banned(user):
             raise Banned(BAN)
         if before != versions():
             raise Rejected("membership_changed")
@@ -159,32 +167,142 @@ class Bot:
             con.executemany("UPDATE membership SET present=1 WHERE channel=? AND user=?", confirmed)
         return missing
 
+    async def private_card(self, user, text, buttons=()):
+        await self.telegram.call("sendMessage", {
+            "chat_id": user, "text": text, "parse_mode": "HTML",
+            "link_preview_options": {"is_disabled": True},
+            "reply_markup": {"inline_keyboard": list(buttons)},
+        })
+
+    async def class_menu(self, user):
+        grades = sorted(set(self.config.groups.values()) & self.config.channels.keys())
+        await self.private_card(user, "<b>✦ Cube LLM · Выбор класса</b>\n\n"
+                                + ("Выбери класс, чтобы открыть его канал и учебную группу." if grades
+                                   else "Учебные группы пока не настроены."),
+                                [[{"text": f"{grade} класс", "callback_data": f"join:{grade}"}] for grade in grades])
+
+    async def onboarding(self, user, stage="start"):
+        if self.access_banned(user):
+            await self.private_card(user, self.ban_message(user))
+            return
+        if stage == "start":
+            main = self.config.channels.get(0)
+            if not main:
+                await self.private_card(user, TEMPORARY)
+                return
+            await self.private_card(user, "<b>✦ Cube LLM</b>\n<i>Школьный помощник</i>\n\n"
+                                    "Привет! Помогу разобраться в теме и решить задание по тексту или фото. "
+                                    "Для начала подпишись на основной канал.",
+                                    [[{"text": main.label, "url": main.url}],
+                                     [{"text": "Проверить подписку", "callback_data": "join:main"}],
+                                     [{"text": "Мои приглашения", "callback_data": "join:referrals"}]])
+            return
+        try:
+            if await self.missing(user, user, onboarding=True):
+                await self.onboarding(user)
+                return
+            if stage == "main":
+                await self.class_menu(user)
+                return
+            grade = int(stage)
+            if grade not in self.config.channels or grade not in self.config.groups.values():
+                await self.class_menu(user)
+                return
+            await self.class_card(user, grade)
+        except (Rejected, UnknownDelivery):
+            await self.private_card(user, TEMPORARY,
+                                    [[{"text": "Повторить проверку", "callback_data": f"join:{stage}"}]])
+
+    async def class_card(self, user, grade):
+        channel = self.config.channels[grade]
+        buttons = [[{"text": f"Подписаться на канал {grade} класса", "url": channel.url}]]
+        for number, chat in enumerate(chat for chat, value in self.config.groups.items() if value == grade):
+            url = self.config.group_urls.get(chat)
+            if not url:
+                try:
+                    info = await self.telegram.call("getChat", {"chat_id": chat})
+                    username = info.get("username")
+                    if username and re.fullmatch(r"[A-Za-z0-9_]+", username):
+                        url = f"https://t.me/{username}"
+                    else:
+                        candidate = info.get("invite_link") or ""
+                        if re.fullmatch(r"https://t\.me/(?:\+|joinchat/)?[A-Za-z0-9_-]+", candidate):
+                            url = candidate
+                except (Rejected, UnknownDelivery):
+                    pass
+            if url:
+                label = f"Открыть группу {grade} класса" if not number else f"Открыть группу {grade} класса · {number + 1}"
+                buttons.append([{"text": label, "url": url}])
+        available = len(buttons) > 1
+        buttons.append([{"text": "Выбрать другой класс", "callback_data": "join:main"}])
+        await self.private_card(user, f"<b>✦ Cube LLM · {grade} класс</b>\n\n"
+                                + ("Подпишись на канал класса, затем открой группу и упомяни бота в своём вопросе."
+                                   if available else "Подпишись на канал класса. Ссылка на группу пока недоступна."),
+                                buttons)
+
+    async def check_group_from_private(self, user, action):
+        rows = self.store.rows("SELECT chat FROM callbacks WHERE id=? AND user=? AND expires>?",
+                               (action, user, time.time()))
+        if not rows or rows[0]["chat"] not in self.config.groups:
+            await self.onboarding(user)
+            return
+        try:
+            missing = await self.missing(rows[0]["chat"], user, onboarding=True)
+        except (Rejected, UnknownDelivery):
+            await self.private_card(user, TEMPORARY)
+            return
+        if missing:
+            await self.private_card(user, "<b>Подписка ещё не подтверждена</b>\n\n" + SUBSCRIBE,
+                                    [[{"text": channel.label, "url": channel.url}] for channel in missing] +
+                                    [[{"text": "Проверить подписку", "callback_data": f"check:{action}"}]])
+        else:
+            await self.private_card(user, "<b>✓ Подписки подтверждены</b>\n\nМожешь вернуться в группу и задать вопрос.")
+
+    async def referral_card(self, user, link):
+        confirmed, pending = self.store.referral_counts(user)
+        cap = BASE_DAILY_REQUESTS + 2 * confirmed
+        used, private = self.store.rows(
+            "SELECT COALESCE(SUM(cost),0) AS cost,COALESCE(SUM(private),0) AS direct "
+            "FROM daily_requests WHERE user=? AND day=?", (user, self.day()),
+        )[0].values()
+        remaining = max(0, cap - used)
+        balance = f"<b>Запросы сегодня</b> · {remaining} из {cap}"
+        if user in self.config.admin_ids():
+            access = "<b>Режим администратора</b> · без квоты"
+            balance = ""
+        elif confirmed >= 40:
+            access = f"<b>Запросы в ЛС</b> · {min(40 - private, remaining // 2)} из 40"
+        else:
+            access = f"<b>До открытия запросов в ЛС</b> · {40 - confirmed}"
+        url = f"https://t.me/{self.username}?start=ref_{link}"
+        share = "https://t.me/share/url?" + urlencode({"url": url, "text": "Присоединяйся к Cube LLM"})
+        await self.private_card(user, "<b>✦ Cube LLM · Приглашения</b>\n\n"
+                                f"<b>Подтверждено</b> · {confirmed}\n<b>В ожидании</b> · {pending}\n"
+                                + (balance + "\n" if balance else "") + access + "\n\n"
+                                "Друг засчитывается после первого ответа в группе с активными подписками. "
+                                "За него начислятся 2 дополнительных запроса в сутки.\n\n"
+                                f"<code>{html.escape(url)}</code>",
+                                [[{"text": "Поделиться приглашением", "url": share}]])
+
     async def private_request(self, message):
         chat = message["chat"]["id"]
         text = message.get("text", message.get("caption", ""))
-        command = re.fullmatch(r"/(start|referrals)(?:@\w+)?(?: +(ref_[A-Za-z0-9_-]{1,48}))?", text.strip())
+        command = re.fullmatch(r"/(start|referrals)(?:@\w+)?(?: +((?:ref_|check_)[A-Za-z0-9_-]{1,48}))?", text.strip())
         user = message["from"]["id"]
-        if banned(self.store, user):
+        if self.access_banned(user):
             await self.telegram.call("sendMessage", {"chat_id": chat, "text": self.ban_message(user)})
             return None
-        code = command[2][4:] if command and command[1] == "start" and command[2] else None
+        code = command[2][4:] if command and command[1] == "start" and (command[2] or "").startswith("ref_") else None
         link = self.store.referral_start(user, code, secrets.token_urlsafe(12))
-        confirmed, pending = self.store.referral_counts(user)
+        confirmed, _ = self.store.referral_counts(user)
         if command:
-            cap = BASE_DAILY_REQUESTS + 2 * confirmed
-            used, private = self.store.rows(
-                "SELECT COALESCE(SUM(cost),0) AS cost,COALESCE(SUM(private),0) AS direct "
-                "FROM daily_requests WHERE user=? AND day=?", (user, self.day()),
-            )[0].values()
-            access = (f"Осталось запросов в ЛС: {min(40 - private, max(0, cap - used) // 2)} из 40."
-                      if confirmed >= 40 else f"До доступа к запросам в ЛС: {40 - confirmed}.")
-            await self.telegram.call("sendMessage", {"chat_id": chat, "text": (
-                f"Ваша ссылка: https://t.me/{self.username}?start=ref_{link}\n\n"
-                f"Подтверждено: {confirmed}. Ожидают подтверждения: {pending}.\n"
-                f"Остаток общего лимита: {max(0, cap - used)} из {cap}. {access}\n\n"
-                "Приглашение засчитывается после первого ответа в группе с активными подписками. "
-                "Ответ в ЛС расходует два запроса из общего лимита."
-            )})
+            argument = command[2] or ""
+            if command[1] == "referrals":
+                await self.referral_card(user, link)
+            elif argument.startswith("check_"):
+                await self.check_group_from_private(user, argument[6:])
+            else:
+                await self.onboarding(user)
             return None
         cited = message.get("reply_to_message", {})
         if message.get("document") or cited.get("document") or DOCKER_FILE.search(
@@ -193,7 +311,7 @@ class Bot:
             await self.telegram.call("sendMessage", {"chat_id": chat, "text":
                 "В ЛС принимаются текст и фотографии. Dockerfile и файлы Compose запрещены."})
             return None
-        if confirmed < 40:
+        if confirmed < 40 and user not in self.config.admin_ids():
             await self.telegram.call("sendMessage", {"chat_id": chat, "text": PRIVATE_LOCKED})
             return None
         return text if text or message.get("photo") else None
@@ -301,7 +419,7 @@ class Bot:
                 sent = await self.telegram.call("sendMessage", {
                     "chat_id": chat, "text": text, "parse_mode": "HTML",
                     **({"message_thread_id": thread} if thread else {}),
-                    "reply_markup": self.markup(channels.values(), action),
+                    "reply_markup": self.markup(channels.values(), action, chat),
                 })
                 self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
                                (action, chat, user["id"], sent["message_id"], time.time() + 600))
@@ -363,7 +481,7 @@ class Bot:
             return
         job = {"id": job_id, "chat": chat, "message": mid, "thread": thread, "user": user}
         try:
-            if banned(self.store, user):
+            if self.access_banned(user):
                 raise Banned(BAN)
             missing = await self.missing(chat, user)
             if not self.authorize(job, missing):
@@ -425,16 +543,17 @@ class Bot:
         ):
             return
         action = secrets.token_urlsafe(24)
-        markup = self.markup(missing, action)
+        markup = self.markup(missing, action, job["chat"])
         sent = await self.telegram.call("sendMessage", self.reply(job) | {"text": text, "reply_markup": markup})
         self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
                        (action, job["chat"], job["user"], sent["message_id"], time.time() + 600))
 
-    @staticmethod
-    def markup(missing, action):
+    def markup(self, missing, action, chat=None):
+        button = ({"url": f"https://t.me/{self.username}?start=check_{action}"}
+                  if chat in self.config.groups else {"callback_data": action})
         return {"inline_keyboard": [
             *[[{"text": c.label, "url": c.url}] for c in missing],
-            [{"text": "Проверить подписку", "callback_data": action}],
+            [{"text": "Проверить подписку", **button}],
         ]}
 
     async def callback(self, query):
@@ -445,6 +564,19 @@ class Bot:
             return
         chat, user = peer["id"], sender
         action = query.get("data", "")
+        if peer.get("type") == "private" and re.fullmatch(r"(?:join:(?:main|referrals|[7-9]|10|11)|check:[A-Za-z0-9_-]{1,48})", action):
+            await self.telegram.call("answerCallbackQuery", {"callback_query_id": query["id"]})
+            scope, value = action.split(":", 1)
+            if self.access_banned(user):
+                await self.private_card(user, self.ban_message(user))
+            elif scope == "check":
+                await self.check_group_from_private(user, value)
+            elif value == "referrals":
+                link = self.store.referral_start(user, None, secrets.token_urlsafe(12))
+                await self.referral_card(user, link)
+            else:
+                await self.onboarding(user, value)
+            return
         args = (action, chat, user, msg.get("message_id"), time.time())
         valid = self.store.run(
             "DELETE FROM callbacks WHERE id=? AND chat=? AND user=? AND message=? AND expires>?", args
@@ -454,7 +586,7 @@ class Bot:
                                      ({} if valid else {"text": "Кнопка больше недоступна."}))
             if not valid:
                 return
-            if banned(self.store, user):
+            if self.access_banned(user):
                 self.store.count_access_denial(self.day(), "ban")
                 await self.telegram.call("editMessageText", {
                     "chat_id": chat, "message_id": msg["message_id"], "text": self.ban_message(user),
@@ -479,7 +611,7 @@ class Bot:
                 "chat_id": chat, "message_id": msg["message_id"],
                 "text": TEMPORARY if missing is None else "Подпишитесь на оставшиеся каналы и проверьте подписку ещё раз." if missing else
                 f"Подписки подтверждены. Доступен общий суточный лимит. Повторите обращение к @{self.username}.",
-                "reply_markup": self.markup(missing or [], new) if missing is None or missing else {"inline_keyboard": []},
+                "reply_markup": self.markup(missing or [], new, chat) if missing is None or missing else {"inline_keyboard": []},
             })
         except (Rejected, UnknownDelivery):
             return
@@ -566,7 +698,7 @@ class Bot:
             self.store.finish(job_id, False)
             return
         try:
-            if banned(self.store, job["user"]):
+            if self.access_banned(job["user"]):
                 raise Banned(BAN)
             if job["state"] in {"queued", "resume"}:
                 if not job["waiting"]:
@@ -657,7 +789,7 @@ class Bot:
             action = secrets.token_urlsafe(24)
             markup = None
             if error.missing:
-                markup = self.markup(error.missing, action)
+                markup = self.markup(error.missing, action, chat)
             try:
                 status_id = await self.status(job, str(error), markup)
             except (Rejected, UnknownDelivery):
@@ -696,11 +828,13 @@ class Bot:
             raise Unavailable(TEMPORARY) from None
 
     def authorize(self, job, missing):
-        if banned(self.store, job["user"]):
+        if self.access_banned(job["user"]):
             raise Banned(BAN)
         private = job["chat"] == job["user"]
         if not private and job["chat"] not in self.config.groups:
             return False
+        if job["user"] in self.config.admin_ids():
+            return True
         return self.store.reserve_request(job["user"], self.day(), job["id"], private, not missing)
 
     async def status(self, job, text, markup=None):
@@ -732,7 +866,7 @@ class Bot:
             raise UnknownDelivery("delivery content changed")
         fallback = bool(checkpoint["cleanup"])
         for index in range(job["progress"], len(parts)):
-            if banned(self.store, job["user"]):
+            if self.access_banned(job["user"]):
                 job["progress"] = index
                 raise Banned(BAN)
             if index:

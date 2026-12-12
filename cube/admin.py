@@ -111,10 +111,7 @@ def build_admin(config, store, client, vault):
     )
 
     def admins():
-        try:
-            return {telegram_id(value.strip()) for value in config.get("ADMIN_TELEGRAM_IDS").split(",") if value.strip()}
-        except ValueError:
-            return set()
+        return config.admin_ids()
 
     def enabled():
         return bool(secure_origin and client_id.isdecimal() and client_secret and len(cookie_secret) >= 32 and admins())
