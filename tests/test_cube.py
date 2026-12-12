@@ -1504,3 +1504,42 @@ def test_long_literature_answer_skips_image_api(tmp_path, monkeypatch):
     generate.assert_not_awaited()
     assert any(method == "editMessageText" for method, _ in service.telegram.calls)
     assert service.store.rows("SELECT state FROM jobs") == [{"state": "done"}]
+
+
+def test_subscription_prompt_after_first_answer_and_both_channels_required(tmp_path):
+    service = bot(tmp_path)
+    service.telegram.left.update({-900, -907})
+
+    async def scenario():
+        await run_one(service, message())
+        prompt = [data for method, data in service.telegram.calls
+                  if method == "sendMessage" and "Первый ответ готов" in data["text"]]
+        assert len(prompt) == 1
+        keyboard = prompt[0]["reply_markup"]["inline_keyboard"]
+        assert {row[0]["text"] for row in keyboard} == {
+            "Основной канал", "Канал 7 класса", "Проверить подписку",
+        }
+        row, = service.store.rows("SELECT * FROM callbacks")
+        service.telegram.left.remove(-900)
+        await service.callback({"id": "test", "data": row["id"], "from": {"id": 50},
+                                "message": {"chat": {"id": -1001, "type": "supergroup"},
+                                            "message_id": row["message"]}})
+        assert "оставшиеся каналы" in service.telegram.calls[-1][1]["text"]
+        assert service.telegram.calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["text"] == "Канал 7 класса"
+
+    asyncio.run(scenario())
+
+
+def test_leave_in_first_channel_invalidates_full_subscription_check(tmp_path, monkeypatch):
+    service = bot(tmp_path)
+    call = service.telegram.call
+
+    async def concurrent_leave(method, data=None, files=None):
+        response = await call(method, data, files)
+        if method == "getChatMember" and data == {"chat_id": -900, "user_id": 50}:
+            await service.handle(membership_update(23, -907, "member", "left"))
+        return response
+
+    monkeypatch.setattr(service.telegram, "call", concurrent_leave)
+    with pytest.raises(Rejected, match="membership_changed"):
+        asyncio.run(service.missing(-1001, 50))
