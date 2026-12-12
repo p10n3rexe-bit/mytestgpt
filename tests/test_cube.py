@@ -1396,3 +1396,70 @@ def test_fifth_off_topic_question_persists_ban_and_enforces_telegram(tmp_path):
         -1001, *(channel.id for channel in service.config.channels.values())
     }
     assert not service.store.rows("SELECT * FROM topic_ban_targets")
+
+
+def test_referral_attribution_and_shared_request_limits(tmp_path):
+    store = Store(tmp_path)
+    assert store.referral_start(100, None, "owner") == "owner"
+    assert store.referral_start(200, "owner", "new") == "new"
+    assert store.referral_start(200, "other", "ignored") == "new"
+    assert store.referral_start(100, "owner", "ignored") == "owner"
+    assert store.referral_counts(100) == (0, 1)
+    assert store.reserve_request(200, "day", "guest", False, False)
+    store.finish("guest", True)
+    assert not store.reserve_request(200, "day", "other-group", False, False)
+    assert store.referral_counts(100) == (0, 1)
+    assert store.reserve_request(200, "day", "member", False, True)
+    store.finish("member", True)
+    assert store.referral_counts(100) == (1, 0)
+    for index in range(17):
+        assert store.reserve_request(100, "day", f"group-{index}", False, True)
+    assert not store.reserve_request(100, "day", "extra", False, True)
+    assert not store.reserve_request(100, "next", "locked", True, True)
+
+
+def test_referral_unlock_private_cap_and_weighted_balance(tmp_path):
+    store = Store(tmp_path)
+    with store.transaction() as con:
+        con.executemany("INSERT INTO referrals VALUES (?,100,1)", [(i,) for i in range(200, 240)])
+    assert not store.reserve_request(100, "day", "no-subscription", True, False)
+    for index in range(40):
+        assert store.reserve_request(100, "day", f"direct-{index}", True, True)
+    assert not store.reserve_request(100, "day", "direct-40", True, True)
+    for index in range(15):
+        assert store.reserve_request(100, "day", f"group-{index}", False, True)
+    assert not store.reserve_request(100, "day", "group-15", False, True)
+    store.finish("direct-0", False)
+    assert store.reserve_request(100, "day", "retry", True, True)
+
+
+def test_private_referrals_available_before_private_questions_unlock(tmp_path):
+    service = bot(tmp_path)
+    incoming = {"chat": {"id": 123, "type": "private"}, "from": {"id": 123},
+                "message_id": 1, "text": "/referrals"}
+    asyncio.run(run_one(service, incoming))
+    assert "https://t.me/CubeBot?start=ref_" in service.telegram.calls[-1][1]["text"]
+    asyncio.run(run_one(service, incoming | {"message_id": 2, "text": "Расскажи о музыке"}, update=2))
+    assert "40 подтверждённых" in service.telegram.calls[-1][1]["text"]
+    assert not service.store.rows("SELECT id FROM jobs")
+
+
+def test_unlocked_private_answer_and_docker_denial(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    service = bot(tmp_path)
+    with service.store.transaction() as con:
+        con.executemany("INSERT INTO referrals VALUES (?,123,1)", [(i,) for i in range(200, 240)])
+    solve_private = AsyncMock(return_value=(answer(), None))
+    monkeypatch.setattr(service.solver, "solve_private", solve_private, raising=False)
+    incoming = {"chat": {"id": 123, "type": "private"}, "from": {"id": 123}, "message_id": 1}
+    asyncio.run(run_one(service, incoming | {"document": {"file_name": "Dockerfile"}}, update=1))
+    asyncio.run(run_one(service, incoming | {"message_id": 2, "text": "Создай Dockerfile"}, update=2))
+    solve_private.assert_not_awaited()
+    asyncio.run(run_one(
+        service, incoming | {"message_id": 3, "text": "Посоветуй музыку для прогулки"}, update=3,
+    ))
+    solve_private.assert_awaited_once()
+    assert service.store.rows("SELECT cost,private,used FROM daily_requests") == [
+        {"cost": 2, "private": 1, "used": 1},
+    ]

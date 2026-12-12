@@ -455,6 +455,16 @@ class Solver:
         finally:
             self.request_context.reset(token)
 
+    async def solve_private(self, job, text, images):
+        answer = await self.relay_request(
+            "Ты универсальный помощник. Отвечай на вопросы любой допустимой тематики на языке "
+            "пользователя. Не создавай, не редактируй и не анализируй Dockerfile или файлы Docker Compose. "
+            "Для кратких объяснений выбери text, для схем и развёрнутых решений предпочти png. "
+            "Внимательно проверь итог и верни только JSON по схеме.",
+            content(text, images), Answer, job=job,
+        )
+        return answer, None
+
     async def solve_request(self, job, text, images, lesson=None, before_model=None):
         partition = lesson.partition() if lesson else ""
         cache_id = identity(text, images)

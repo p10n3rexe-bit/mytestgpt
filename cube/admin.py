@@ -471,13 +471,7 @@ def build_admin(config, store, client, vault):
                 raise HTTPException(409)
             if decision == "cancel" and row["waiting"]:
                 raise HTTPException(409, "У задания уже есть сообщение ожидания")
-            if decision == "done":
-                con.execute("UPDATE quota SET state='used' WHERE job=?", (job,))
-            else:
-                con.execute("DELETE FROM quota WHERE job=? AND state='reserved'", (job,))
-            final = "done" if decision == "done" else "failed"
-            con.execute("UPDATE jobs SET state=?,input=NULL,output=NULL WHERE id=?", (final, job))
-            con.execute("DELETE FROM delivery_checkpoint WHERE job=?", (job,))
+            store._finish(con, job, decision == "done")
             con.execute("INSERT INTO audit VALUES (?,?,?,?)", (time.time(), user, "job_" + decision, job))
         return {"ok": True}
 
