@@ -29,8 +29,8 @@ DAILY_LIMIT = "Суточный лимит запросов исчерпан. П
 PRIVATE_LOCKED = "Для запросов в ЛС нужно 40 подтверждённых приглашений. Прогресс и ссылка доступны в /referrals."
 DOCKER_FILE = re.compile(r"(?i)\b(?:dockerfile(?:s|[-.][\w.-]+)?|(?:docker-)?compose(?:[.-][\w-]+)*\.ya?ml)\b")
 USED = (
-    "Ваш бесплатный ответ на сегодня использован. Подпишитесь на необходимые каналы, "
-    "чтобы получить доступ к общему суточному лимиту."
+    "Первый ответ готов. Чтобы продолжить сегодня, подпишитесь на каналы ниже "
+    "и нажмите «Проверить подписку»."
 )
 TEMPORARY = "Не удалось проверить подписки. Повторите обращение позже."
 LOG = logging.getLogger("cube.bot")
@@ -127,6 +127,20 @@ class Bot:
         except KeyError:
             raise Rejected("channel_config") from None
         missing = []
+        confirmed = []
+        for channel in channels.values():
+            self.store.run("INSERT OR IGNORE INTO membership(channel,user) VALUES (?,?)", (channel.id, user))
+
+        def versions():
+            return {
+                channel_id: (
+                    self.store.rows("SELECT update_id FROM membership WHERE channel=? AND user=?", (channel_id, user)),
+                    self.store.kv(f"channel_event_{channel_id}", {}),
+                )
+                for channel_id in channels
+            }
+
+        before = versions()
         for channel in channels.values():
             async with self.member_slots:
                 admin = await self.telegram.call("getChatMember", {"chat_id": channel.id, "user_id": self.bot_id})
@@ -136,20 +150,19 @@ class Bot:
                                (f"channel_diagnostic_{channel.id}", diagnosis))
                 if status not in {"creator", "administrator"}:
                     raise Rejected("channel_permissions")
-                self.store.run("INSERT OR IGNORE INTO membership(channel,user) VALUES (?,?)", (channel.id, user))
-                before = self.store.rows("SELECT update_id FROM membership WHERE channel=? AND user=?", (channel.id, user))
-                rights_before = self.store.kv(f"channel_event_{channel.id}", {})
                 member = await self.telegram.call("getChatMember", {"chat_id": channel.id, "user_id": user})
-                after = self.store.rows("SELECT update_id FROM membership WHERE channel=? AND user=?", (channel.id, user))
-                if before != after or rights_before != self.store.kv(f"channel_event_{channel.id}", {}):
-                    raise Rejected("membership_changed")
-                if banned(self.store, user):
-                    raise Banned(BAN)
-                if not subscribed(member):
-                    missing.append(channel)
+                if "user" in member and member["user"].get("id") != user:
+                    raise Rejected("membership_identity")
+                if subscribed(member):
+                    confirmed.append((channel.id, user))
                 else:
-                    self.store.run("UPDATE membership SET present=1 WHERE channel=? AND user=?",
-                                   (channel.id, user))
+                    missing.append(channel)
+        if banned(self.store, user):
+            raise Banned(BAN)
+        if before != versions():
+            raise Rejected("membership_changed")
+        with self.store.transaction() as con:
+            con.executemany("UPDATE membership SET present=1 WHERE channel=? AND user=?", confirmed)
         return missing
 
     async def private_request(self, message):
@@ -458,18 +471,21 @@ class Bot:
                 return
             try:
                 missing = await self.missing(chat, user)
+            except Banned:
+                await self.telegram.call("editMessageText", {
+                    "chat_id": chat, "message_id": msg["message_id"], "text": self.ban_message(user),
+                    "reply_markup": {"inline_keyboard": []},
+                })
+                return
             except (Rejected, UnknownDelivery):
                 missing = None
             new = secrets.token_urlsafe(24)
-            if missing:
-                self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
-                               (new, chat, user, msg["message_id"], time.time() + 600))
-            if missing is None:
+            if missing is None or missing:
                 self.store.run("INSERT INTO callbacks VALUES (?,?,?,?,?)",
                                (new, chat, user, msg["message_id"], time.time() + 600))
             await self.telegram.call("editMessageText", {
                 "chat_id": chat, "message_id": msg["message_id"],
-                "text": TEMPORARY if missing is None else LIMIT if missing else
+                "text": TEMPORARY if missing is None else "Подпишитесь на оставшиеся каналы и проверьте подписку ещё раз." if missing else
                 f"Подписки подтверждены. Доступен общий суточный лимит. Повторите обращение к @{self.username}.",
                 "reply_markup": self.markup(missing or [], new) if missing is None or missing else {"inline_keyboard": []},
             })
