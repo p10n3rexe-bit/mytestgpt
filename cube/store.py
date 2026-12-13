@@ -87,6 +87,15 @@ class Store:
                 private INTEGER NOT NULL, subscribed INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS daily_requests_user ON daily_requests(user,day);
+            CREATE TABLE IF NOT EXISTS registered_groups (
+                chat INTEGER PRIMARY KEY, title TEXT NOT NULL, grade INTEGER NOT NULL CHECK(grade BETWEEN 7 AND 11)
+            );
+            CREATE TABLE IF NOT EXISTS registered_channels (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, url TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS channel_bindings (
+                chat INTEGER PRIMARY KEY, channel INTEGER NOT NULL REFERENCES registered_channels(id)
+            );
             CREATE TABLE IF NOT EXISTS welcomes (
                 chat INTEGER, user INTEGER, date INTEGER, present INTEGER, source TEXT,
                 PRIMARY KEY(chat,user)
