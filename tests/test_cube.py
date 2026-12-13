@@ -1620,3 +1620,59 @@ def test_admin_uses_group_and_private_without_access_quotas(tmp_path, monkeypatc
     solve_private.assert_awaited_once()
     assert not service.store.rows("SELECT * FROM daily_requests")
     assert not any(method == "getChatMember" for method, _ in service.telegram.calls)
+
+
+def test_telegram_registration_persists_group_channel_and_main(tmp_path, monkeypatch):
+    service = bot(tmp_path)
+    service.config.env["ADMIN_TELEGRAM_IDS"] = "50"
+    call = service.telegram.call
+
+    async def telegram_call(method, data=None, files=None):
+        if method == "getChat":
+            return {"id": data["chat_id"], "type": "channel", "title": "Учебный канал"}
+        return await call(method, data, files)
+
+    monkeypatch.setattr(service.telegram, "call", telegram_call)
+    group = {"id": -1200, "title": "Новая учебная группа", "type": "supergroup"}
+    private = {"id": 50, "type": "private"}
+
+    async def send(chat, text, update, user=50):
+        await service.handle({"update_id": update, "message": {
+            "chat": chat, "from": {"id": user}, "text": text, "message_id": update,
+        }})
+
+    async def scenario():
+        await send(group, "/reg 10", 1, user=51)
+        assert not service.allowed(group)
+        await send(group, "/reg@CubeBot 10", 2)
+        assert service.allowed(group)
+        assert service.config.groups[-1200] == 10
+        await send(private, "/reg_c", 3)
+        await send(private, "-1300", 4)
+        await send(private, "http://example.org", 5)
+        await send(private, "https://t.me/class_example", 6)
+        buttons = service.telegram.calls[-1][1]["reply_markup"]["inline_keyboard"]
+        assert buttons[0][0]["text"] == "Основной канал"
+        action, = [row[0]["callback_data"] for row in buttons if row[0]["text"] == group["title"]]
+        await service.handle({"callback_query": {"id": "stolen", "data": action, "from": {"id": 51},
+                                                "message": {"chat": private}}})
+        assert not service.store.rows("SELECT * FROM channel_bindings")
+        await service.handle({"callback_query": {"id": "bind", "data": action, "from": {"id": 50},
+                                                "message": {"chat": private}}})
+        assert service.registration.class_channel(-1200).id == -1300
+        assert service.config.channels[10].id != -1300
+        await send(private, "/reg_c", 7)
+        await send(private, "-1400", 8)
+        await send(private, "https://t.me/main_example", 9)
+        main_action = service.telegram.calls[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        await service.handle({"callback_query": {"id": "main", "data": main_action, "from": {"id": 50},
+                                                "message": {"chat": private}}})
+
+    asyncio.run(scenario())
+    restarted = bot(tmp_path)
+    assert restarted.config.groups[-1200] == 10
+    assert restarted.registration.class_channel(-1200).url == "https://t.me/class_example"
+    assert restarted.config.channels[0].id == -1400
+    assert asyncio.run(restarted.missing(-1200, 51)) == []
+    assert {data["chat_id"] for method, data in restarted.telegram.calls
+            if method == "getChatMember" and data["user_id"] == 51} == {-1300, -1400}

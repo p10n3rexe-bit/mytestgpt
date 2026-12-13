@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from .membership import Banned, banned, channel_event, mark_bot_rights, record_off_topic, topic_banned, welcome_transition
+from .registration import Registration
 from .render import slices
 from .school import BAN, VERSION, Lesson, OffTopic, command, local_response
 from .solver import Answer, ProviderError, RelayUnavailable, Unavailable
@@ -78,6 +79,7 @@ class Bot:
         self.album_tasks = set()
         self.wake = asyncio.Event()
         self.member_slots = asyncio.Semaphore(2)
+        self.registration = Registration(self)
 
     def allowed(self, chat):
         return chat.get("type") in {"group", "supergroup"} and chat.get("id") in self.config.groups
@@ -96,7 +98,8 @@ class Bot:
     def off_topic_warning(self, job, message):
         if job["user"] in self.config.admin_ids():
             return message
-        targets = {job["chat"], *(channel.id for channel in self.config.channels.values())}
+        targets = {job["chat"], *(channel.id for channel in self.config.channels.values()),
+                   *(channel.id for channel in self.registration.bound.values())}
         count = record_off_topic(self.store, job, targets)
         if count == 5:
             return self.ban_message(job["user"])
@@ -123,11 +126,12 @@ class Bot:
             return []
         if self.access_banned(user):
             raise Banned(BAN)
-        grades = (0,) if chat == user else (self.config.groups[chat], 0)
-        try:
-            channels = {self.config.channels[g].id: self.config.channels[g] for g in grades}
-        except KeyError:
-            raise Rejected("channel_config") from None
+        required = [self.config.channels.get(0)]
+        if chat != user:
+            required.append(self.registration.class_channel(chat))
+        if any(channel is None for channel in required):
+            raise Rejected("channel_config")
+        channels = {channel.id: channel for channel in required}
         missing = []
         confirmed = []
         for channel in channels.values():
@@ -175,7 +179,7 @@ class Bot:
         })
 
     async def class_menu(self, user):
-        grades = sorted(set(self.config.groups.values()) & self.config.channels.keys())
+        grades = sorted({grade for chat, grade in self.config.groups.items() if self.registration.class_channel(chat)})
         await self.private_card(user, "<b>✦ Cube LLM · Выбор класса</b>\n\n"
                                 + ("Выбери класс, чтобы открыть его канал и учебную группу." if grades
                                    else "Учебные группы пока не настроены."),
@@ -205,7 +209,7 @@ class Bot:
                 await self.class_menu(user)
                 return
             grade = int(stage)
-            if grade not in self.config.channels or grade not in self.config.groups.values():
+            if not any(value == grade and self.registration.class_channel(chat) for chat, value in self.config.groups.items()):
                 await self.class_menu(user)
                 return
             await self.class_card(user, grade)
@@ -214,9 +218,15 @@ class Bot:
                                     [[{"text": "Повторить проверку", "callback_data": f"join:{stage}"}]])
 
     async def class_card(self, user, grade):
-        channel = self.config.channels[grade]
-        buttons = [[{"text": f"Подписаться на канал {grade} класса", "url": channel.url}]]
-        for number, chat in enumerate(chat for chat, value in self.config.groups.items() if value == grade):
+        buttons = []
+        channels = set()
+        available = False
+        for number, chat in enumerate(chat for chat, value in self.config.groups.items()
+                                      if value == grade and self.registration.class_channel(chat)):
+            channel = self.registration.class_channel(chat)
+            if channel.id not in channels:
+                buttons.append([{"text": f"Подписаться · {channel.label}", "url": channel.url}])
+                channels.add(channel.id)
             url = self.config.group_urls.get(chat)
             if not url:
                 try:
@@ -233,7 +243,7 @@ class Bot:
             if url:
                 label = f"Открыть группу {grade} класса" if not number else f"Открыть группу {grade} класса · {number + 1}"
                 buttons.append([{"text": label, "url": url}])
-        available = len(buttons) > 1
+                available = True
         buttons.append([{"text": "Выбрать другой класс", "callback_data": "join:main"}])
         await self.private_card(user, f"<b>✦ Cube LLM · {grade} класс</b>\n\n"
                                 + ("Подпишись на канал класса, затем открой группу и упомяни бота в своём вопросе."
@@ -322,10 +332,13 @@ class Bot:
                 await self.member_update(update[kind], kind, update["update_id"])
                 return
         if "callback_query" in update:
-            await self.callback(update["callback_query"])
+            if not await self.registration.callback(update["callback_query"]):
+                await self.callback(update["callback_query"])
             return
         message = update.get("message") or update.get("edited_message")
         if not message:
+            return
+        if "message" in update and await self.registration.message(message):
             return
         private = message["chat"].get("type") == "private"
         if not private and not self.allowed(message["chat"]):
@@ -365,8 +378,7 @@ class Bot:
     async def member_update(self, event, kind, update_id):
         chat = event["chat"]
         chat_id = chat["id"]
-        if chat_id in {self.config.channels[g].id for g in {0, *self.config.groups.values()}
-                       if g in self.config.channels}:
+        if chat_id in {channel.id for channel in (*self.config.channels.values(), *self.registration.bound.values())}:
             if kind == "my_chat_member":
                 mark_bot_rights(self.store, chat_id, event, update_id)
             else:
@@ -389,8 +401,9 @@ class Bot:
         grade = self.config.groups.get(chat)
         if grade not in range(7, 12):
             return
-        channels = {self.config.channels[g].id: self.config.channels[g] for g in (0, grade)
-                    if g in self.config.channels}
+        channels = {channel.id: channel for channel in (
+            self.config.channels.get(0), self.registration.class_channel(chat),
+        ) if channel}
         for user in users:
             if user.get("is_bot") or not user.get("id") or user["id"] == self.bot_id:
                 continue
